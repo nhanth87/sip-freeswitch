@@ -94,10 +94,11 @@ setsid bash -c "
   export SF_TRUNK_FREESWITCH_URI=sip:1000@${FS_IP}:5060
   export SF_IMS_ISC_AS=sip:1000@${FS_IP}:5060
   export SF_FS_CONF_DIR=\$PWD/../../freeswitch/conf
-  export SF_ADMIN_API_KEY=sf-admin
-  export SF_ADMIN_SESSION_HMAC_SECRET=change-me-sf-lab
-  export SF_ADMIN_BOOTSTRAP_PASSWORD=admin
-  export SF_ADMIN_DEV_LOGIN=true
+  # no default credentials (W15): generate one-shot lab values for this shell
+  export SF_ADMIN_API_KEY="$(openssl rand -hex 16)"
+  export SF_ADMIN_SESSION_HMAC_SECRET="$(openssl rand -hex 32)"
+  export SF_ADMIN_BOOTSTRAP_PASSWORD="$(openssl rand -hex 16)"
+  export SF_IMS_SECRET_KEK_HEX="$(openssl rand -hex 16)"
   export SF_CLUSTER_ISPN_ENABLED=false
   export SF_CLUSTER_ISPN_MODE=LOCAL
   export SF_HTTP_PORT=8088

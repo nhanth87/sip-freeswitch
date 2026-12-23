@@ -3,6 +3,7 @@ package et.epc.pgwc;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.microjainslee.api.OutboundCommand;
@@ -11,6 +12,10 @@ import com.microjainslee.ra.diameter.avp.DiameterAvp;
 import com.microjainslee.ra.diameter.command.SendDiameterRequest;
 import com.microjainslee.ra.diameter.events.DiameterAnswerEvent;
 import et.epc.api.Imsi;
+import et.epc.api.diameter.GxAvp;
+import et.epc.pcef.GxPolicy;
+import et.epc.pcef.GxSessionId;
+import et.epc.pcef.GxUpdate;
 import et.epc.pcef.PccRule;
 import et.epc.pcef.PolicyDecision;
 import java.nio.charset.StandardCharsets;
@@ -120,8 +125,35 @@ class WirePcrfClientTest {
         assertEquals(10415L, child(t, 1027).vendorId());
         assertEquals(5L, child(t, 1027).asUnsigned32());
         assertEquals(1004L, child(t, 1032).asUnsigned32());
+        // TS 29.212 Table 5.3.0.1: IP-CAN-Type must carry M, RAT-Type must not.
+        assertTrue(child(t, 1027).mandatory());
+        assertFalse(child(t, 1032).mandatory());
         assertEquals("internet", child(t, 30).asUtf8());
         assertEquals(sid, client.sessionIdFor(0x2a), "Session-Id derives from the Charging-Id");
+    }
+
+    @Test
+    void ccrCarriesTheAccessNetworkChargingIdentifierInItsOwnAvp() {
+        FakeDiameterPort port = new FakeDiameterPort(null);
+        WirePcrfClient client = client(port, true, 2_000L);
+        client.sendCcr(IMSI, "internet", "10.64.0.2", 0x2a, 1, 0).orElseThrow();
+        List<DiameterAvp> t = port.requests.getFirst().avpsStructured();
+
+        DiameterAvp identifier = child(t, GxAvp.ACCESS_NETWORK_CHARGING_IDENTIFIER_GX);
+        assertNotNull(identifier);
+        assertEquals(GxAvp.VENDOR_3GPP, identifier.vendorId());
+        assertTrue(identifier.mandatory());
+        assertEquals(DiameterAvp.Type.GROUPED, identifier.type());
+        DiameterAvp value = child(identifier.children(),
+                GxAvp.ACCESS_NETWORK_CHARGING_IDENTIFIER_VALUE);
+        assertEquals(GxAvp.VENDOR_3GPP, value.vendorId());
+        assertTrue(value.mandatory());
+        assertEquals(DiameterAvp.Type.OCTET_STRING, value.type());
+        // The PCEF identifier in the Access-Network-Charging-Identifier-Value AVP,
+        // four network-order octets - not a re-labelled 3GPP-Charging-Id AVP.
+        assertArrayEquals(new byte[]{0, 0, 0, 0x2a}, value.asOctets());
+        assertEquals(DiameterAvp.Type.OCTET_STRING,
+                child(t, GxAvp.CHARGING_ID_3GPP).type());
     }
 
     @Test
@@ -133,6 +165,35 @@ class WirePcrfClientTest {
         assertEquals(3L, child(t, 416).asUnsigned32());
         assertEquals(1L, child(t, 415).asUnsigned32());
         assertEquals(null, child(t, 8));
+    }
+
+    @Test
+    void ccrCarriesIpv6AddressAsFramedIpv6PrefixFromRfc3162() {
+        FakeDiameterPort port = new FakeDiameterPort(null);
+        WirePcrfClient client = client(port, true, 2_000L);
+        client.sendCcr(IMSI, "internet", "2001:db8::1", 0x2a, 1, 0).orElseThrow();
+        List<DiameterAvp> avps = port.requests.getFirst().avpsStructured();
+        assertEquals(null, child(avps, GxAvp.FRAMED_IP_ADDRESS));
+        DiameterAvp prefix = child(avps, GxAvp.FRAMED_IPV6_PREFIX);
+        assertEquals(0L, prefix.vendorId());
+        assertTrue(prefix.mandatory());
+        // RFC 3162 §2.3: Reserved=0, Prefix-Length=128, followed by 16 address octets.
+        assertArrayEquals(new byte[]{0, (byte) 128, 0x20, 0x01, 0x0d, (byte) 0xb8,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, prefix.asOctets());
+    }
+
+    @Test
+    void ccrCarriesBothAddressFamiliesForADualStackUe() {
+        FakeDiameterPort port = new FakeDiameterPort(null);
+        WirePcrfClient client = client(port, true, 2_000L);
+        client.sendCcr(IMSI, "internet", "10.64.0.2", "2001:db8::1", 0x2a, 1, 0).orElseThrow();
+        List<DiameterAvp> avps = port.requests.getFirst().avpsStructured();
+        assertArrayEquals(new byte[]{10, 64, 0, 2},
+                child(avps, GxAvp.FRAMED_IP_ADDRESS).asOctets());
+        // RFC 3162 §2.3: Reserved=0, Prefix-Length=128, then the 16 address octets.
+        assertArrayEquals(new byte[]{0, (byte) 128, 0x20, 0x01, 0x0d, (byte) 0xb8,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},
+                child(avps, GxAvp.FRAMED_IPV6_PREFIX).asOctets());
     }
 
     @Test
@@ -229,8 +290,7 @@ class WirePcrfClientTest {
     }
 
     @Test
-    void configFromEnvParsesWireKnobs() {
-        System.setProperty("epc.pcrf.wire.mode", "wire");
+    void configFromEnvParsesWireKnobs() {        System.setProperty("epc.pcrf.wire.mode", "wire");
         System.setProperty("epc.pcrf.peer.host", PCRF_HOST);
         System.setProperty("epc.pcrf.peer.port", "3869");
         System.setProperty("epc.pcrf.ccr.timeout-ms", "1234");
@@ -249,5 +309,113 @@ class WirePcrfClientTest {
         }
         // default stays in-process
         assertFalse(GxWireConfig.fromEnv().wire());
+    }
+
+    private static List<DiameterAvp> all(List<DiameterAvp> avps, int code) {
+        List<DiameterAvp> out = new ArrayList<>();
+        for (DiameterAvp a : avps) {
+            if (a.code() == code) {
+                out.add(a);
+            } else if (a.children() != null) {
+                out.addAll(all(a.children(), code));
+            }
+        }
+        return out;
+    }
+
+    /**
+     * TS 29.212 §4.5.6 :2640 + §5.6.2: the CCR-U carries the subscribed ULI / UE time zone, the
+     * Charging-Rule-Report of the terminated bearer (INACTIVE + RESOURCE_ALLOCATION_FAILURE + RAN/NAS
+     * cause) and the reported Event-Triggers.
+     */
+    @Test
+    void ccrUpdateCarriesSubscribedAccessNetworkInfoAndTheBearerReport() {
+        byte[] uli = {(byte) 0x86, 0x12, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05};
+        byte[] timeZone = {0x00, 0x08};
+        byte[] ranCause = {0x01, 0x02, 0x03};
+        GxUpdate update = new GxUpdate(IMSI, "internet", "10.64.0.2", 0x2aL, 3L,
+                List.of(13L, 25L, 53L), uli, timeZone, List.of(ranCause), List.of("voice"));
+
+        List<DiameterAvp> t = WirePcrfClient.ccrUpdate(update);
+
+        assertEquals(2L, child(t, WirePcrfClient.CC_REQUEST_TYPE).asUnsigned32(),
+                "CC-Request-Type UPDATE_REQUEST");
+        assertEquals(3L, child(t, WirePcrfClient.CC_REQUEST_NUMBER).asUnsigned32());
+        DiameterAvp sub = child(t, 443);
+        assertEquals(IMSI.digits(), child(sub.children(), 444).asUtf8());
+        assertEquals("internet", child(t, 30).asUtf8(), "Called-Station-Id = APN of the session");
+        DiameterAvp uliAvp = child(t, WirePcrfClient.USER_LOCATION_INFO);
+        assertEquals(10415L, uliAvp.vendorId());
+        assertFalse(uliAvp.mandatory(), "TS 29.214 Table 5.3.0.1: M-bit cleared");
+        assertArrayEquals(uli, uliAvp.asOctets());
+        DiameterAvp tzAvp = child(t, WirePcrfClient.MS_TIMEZONE);
+        assertEquals(10415L, tzAvp.vendorId());
+        assertFalse(tzAvp.mandatory());
+        assertArrayEquals(timeZone, tzAvp.asOctets());
+
+        DiameterAvp report = child(t, WirePcrfClient.CHARGING_RULE_REPORT);
+        assertEquals(10415L, report.vendorId());
+        assertTrue(report.mandatory(), "Table 5.3.0.1: Charging-Rule-Report M,V");
+        assertEquals("voice", child(report.children(), 1005).asUtf8());
+        assertEquals(1L, child(report.children(), 1019).asUnsigned32(), "PCC-Rule-Status INACTIVE");
+        assertEquals(10L, child(report.children(), 1031).asUnsigned32(),
+                "Rule-Failure-Code RESOURCE_ALLOCATION_FAILURE");
+        DiameterAvp cause = child(report.children(), WirePcrfClient.RAN_NAS_RELEASE_CAUSE);
+        assertFalse(cause.mandatory(), "§5.3.106 Table 5.3.0.1: RAN-NAS-Release-Cause V only");
+        assertArrayEquals(ranCause, cause.asOctets());
+
+        List<DiameterAvp> triggers = all(t, WirePcrfClient.EVENT_TRIGGER);
+        assertEquals(List.of(13L, 25L, 53L),
+                triggers.stream().map(DiameterAvp::asUnsigned32).toList());
+        assertTrue(triggers.stream().allMatch(DiameterAvp::mandatory), "Table 5.3.0.1: Event-Trigger M,V");
+    }
+
+    @Test
+    void ccrUpdateWithoutSubscribedInformationStillCarriesTheBearerReport() {
+        GxUpdate update = new GxUpdate(IMSI, "internet", null, 0x2aL, 1L,
+                List.of(), null, null, List.of(), List.of());
+
+        List<DiameterAvp> t = WirePcrfClient.ccrUpdate(update);
+
+        assertEquals(null, child(t, WirePcrfClient.USER_LOCATION_INFO));
+        assertEquals(null, child(t, WirePcrfClient.MS_TIMEZONE));
+        assertEquals(null, child(t, WirePcrfClient.EVENT_TRIGGER));
+        assertNotNull(child(t, WirePcrfClient.CHARGING_RULE_REPORT),
+                "§4.5.6: the bearer loss is reported even without an event subscription");
+    }
+
+    /** CCA-U: event triggers, install/remove rule names, request number and Session-Release-Cause. */
+    @Test
+    void ccaUpdatePolicyParsesTriggersRulesReleaseAndRequestNumber() {
+        List<DiameterAvp> structured = List.of(
+                DiameterAvp.u32(415, 2L),
+                DiameterAvp.enum32(416, 2L),
+                DiameterAvp.enum32(WirePcrfClient.EVENT_TRIGGER, 10415L, 13L, true),
+                DiameterAvp.enum32(WirePcrfClient.EVENT_TRIGGER, 10415L, 25L, true),
+                DiameterAvp.grouped3gpp(WirePcrfClient.CHARGING_RULE_INSTALL, List.of(
+                        DiameterAvp.grouped3gpp(WirePcrfClient.CHARGING_RULE_DEFINITION, List.of(
+                                DiameterAvp.utf8(WirePcrfClient.CHARGING_RULE_NAME, 10415L, "voice", true))))),
+                DiameterAvp.grouped3gpp(WirePcrfClient.CHARGING_RULE_REMOVE, List.of(
+                        DiameterAvp.utf8(WirePcrfClient.CHARGING_RULE_NAME, 10415L, "old", true))),
+                DiameterAvp.enum32(WirePcrfClient.SESSION_RELEASE_CAUSE, 10415L, 1L, true));
+
+        GxPolicy policy = WirePcrfClient.toPolicy("internet", cca("sid", 2001L, Map.of(), structured));
+
+        assertEquals(2001L, policy.resultCode());
+        assertEquals(2L, policy.requestType());
+        assertEquals(2L, policy.requestNumber());
+        assertEquals(List.of(13L, 25L), policy.eventTriggers());
+        assertEquals(List.of("voice"), policy.installRuleNames());
+        assertEquals(List.of("old"), policy.removeRuleNames());
+        assertEquals(1, policy.sessionReleaseCause());
+        assertTrue(policy.accepted());
+    }
+
+    @Test
+    void sessionIdIsStableAndParsesBackToTheChargingId() {
+        WirePcrfClient client = client(new FakeDiameterPort(null), true, 2_000L);
+        String sid = client.sessionIdFor(0x2aL);
+        assertEquals(GxSessionId.of("epc-pgwc-1.epc.lab", 0x2aL), sid);
+        assertEquals(0x2aL, GxSessionId.chargingId(sid).orElseThrow());
     }
 }

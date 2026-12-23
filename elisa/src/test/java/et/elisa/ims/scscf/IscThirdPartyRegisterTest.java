@@ -1,53 +1,83 @@
 package et.elisa.ims.scscf;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.microjainslee.ra.sipservlet.command.SendRegister;
 import et.elisa.ims.support.ImsTestSupport;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 /**
- * The AS refresh (ESL sessions, sofia rescan) used to run on the SBB thread before the REGISTER
- * 200 OK — ~3 s on the VoLTE chain. notifyAs must return at once and coalesce a burst.
+ * TS 24.229 §5.4.1.7: the S-CSCF sends a third-party REGISTER to every AS of the iFC with the
+ * Request-URI = AS URI, From = S-CSCF URI, To = the public identity, Contact = S-CSCF URI and
+ * the registration Expires (0 for a deregistration). No ESL cache flush.
  */
 class IscThirdPartyRegisterTest {
 
+    private static IscThirdPartyRegister tp(ImsTestSupport.CapturingRa ra, String as) {
+        try {
+            IscThirdPartyRegister tp = new IscThirdPartyRegister();
+            ImsTestSupport.set(tp, "roles", ImsTestSupport.roles(true, true, true, true));
+            ImsTestSupport.set(tp, "isc", router(as));
+            tp.bindSip(ra);
+            return tp;
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static IscAsRouter router(String as) {
+        try {
+            var roles = ImsTestSupport.roles(true, true, true, true);
+            ImsTestSupport.set(roles, "iscAsUri", as);
+            IscAsRouter r = new IscAsRouter();
+            ImsTestSupport.set(r, "roles", roles);
+            ImsTestSupport.set(r, "trunks", null);
+            ImsTestSupport.set(r, "fallbackTrunk", "sip:fallback@127.0.0.1:5062");
+            ImsTestSupport.set(r, "bgcfUri", "");
+            return r;
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     @Test
-    void notifyReturnsAtOnceAndABurstCoalesces() throws Exception {
-        CountDownLatch release = new CountDownLatch(1);
-        CountDownLatch firstStarted = new CountDownLatch(1);
-        AtomicInteger refreshes = new AtomicInteger();
-        IscThirdPartyRegister tp = new IscThirdPartyRegister() {
-            @Override
-            void refreshAs() {
-                refreshes.incrementAndGet();
-                firstStarted.countDown();
-                try {
-                    release.await(5, TimeUnit.SECONDS);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-            }
-        };
-        tp.roles = ImsTestSupport.roles(true, true, true, true);
+    void sendsAThirdPartyRegisterToEachIfcAs() {
+        ImsTestSupport.CapturingRa ra = new ImsTestSupport.CapturingRa();
+        IscThirdPartyRegister tp = tp(ra, "sip:as@127.0.0.1:5062");
 
-        long start = System.nanoTime();
-        tp.notifyAs("sip:u@ims.lab", "sip:u@10.0.0.1", 3600);
-        assertTrue(firstStarted.await(2, TimeUnit.SECONDS), "refresh runs off the caller thread");
-        for (int i = 0; i < 50; i++) {
-            tp.notifyAs("sip:u" + i + "@ims.lab", "sip:u@10.0.0.1", 3600);
-        }
-        long tookMs = (System.nanoTime() - start) / 1_000_000;
-        assertTrue(tookMs < 500, "51 notifies with a stuck AS took " + tookMs + " ms");
+        tp.notifyAs("sip:alice@ims.lab", "{\"as\":[\"sip:as1@x\",\"sip:as2@x\"]}", 3600);
 
-        release.countDown();
-        long deadline = System.currentTimeMillis() + 2_000;
-        while (refreshes.get() < 2 && System.currentTimeMillis() < deadline) {
-            Thread.sleep(10);
-        }
-        Thread.sleep(100);
-        assertTrue(refreshes.get() == 2, "one refresh in flight + one follow-up, got " + refreshes.get());
+        List<SendRegister> regs = ra.ofType(SendRegister.class);
+        assertEquals(2, regs.size(), "one third-party REGISTER per iFC AS");
+        SendRegister first = regs.get(0);
+        assertEquals("sip:as1@x", first.requestUri(), "§5.4.1.7 a): Request-URI = AS URI");
+        assertEquals("sip:scscf.ims.lab:5060", first.fromUri(), "§5.4.1.7 b): From = S-CSCF URI");
+        assertEquals("sip:alice@ims.lab", first.toUri(), "§5.4.1.7 c): To = the public identity");
+        assertEquals("sip:scscf.ims.lab:5060", first.contactUri(), "§5.4.1.7 d): Contact = S-CSCF URI");
+        assertEquals(3600, first.expires(), "§5.4.1.7 e): Expires = the registration value");
+        assertEquals("sip:as2@x", regs.get(1).requestUri());
+    }
+
+    @Test
+    void deregistrationCarriesExpiresZero() {
+        ImsTestSupport.CapturingRa ra = new ImsTestSupport.CapturingRa();
+        IscThirdPartyRegister tp = tp(ra, "sip:as@127.0.0.1:5062");
+
+        tp.notifyAs("sip:alice@ims.lab", "{\"as\":\"sip:as@x\"}", 0);
+
+        SendRegister reg = ra.ofType(SendRegister.class).getFirst();
+        assertEquals(0, reg.expires(), "§5.4.1.7 f): a deregistration carries Expires 0");
+    }
+
+    @Test
+    void skipIfcSendsNothing() {
+        ImsTestSupport.CapturingRa ra = new ImsTestSupport.CapturingRa();
+        IscThirdPartyRegister tp = tp(ra, "sip:as@127.0.0.1:5062");
+
+        tp.notifyAs("sip:alice@ims.lab", "{\"skip\":true}", 3600);
+
+        assertTrue(ra.ofType(SendRegister.class).isEmpty(), "no iFC → no third-party REGISTER");
     }
 }

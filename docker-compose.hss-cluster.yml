@@ -36,6 +36,10 @@ services:
     environment:
       <<: *hss
       EPC_JDBC_URL: jdbc:postgresql://postgres-epc:5432/epc
+      # W15: generated secrets (.env via tools/gen-lab-secrets.sh); the KEK is refused
+      # at start when missing or the public test default (epc-hss JdbcSecretStore).
+      EPC_DB_PASSWORD: ${EPC_DB_PASSWORD:?run tools/gen-lab-secrets.sh}
+      EPC_KEK_HEX: ${EPC_KEK_HEX:?run tools/gen-lab-secrets.sh}
       EPC_CLUSTER_NODE_ID: epc-hss-2
       EPC_CLUSTER_NODE_INDEX: "5"
       EPC_DIAMETER_ORIGIN_HOST: epc-hss-2.epc.lab

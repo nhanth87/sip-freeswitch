@@ -33,6 +33,16 @@ public final class UeAka {
         return new Challenge(rand, autn, Bytes.bytesToSqn(sqn6), m.res(), macOk);
     }
 
+    /**
+     * The Authorization as the P-CSCF forwards it: the UE's value plus the
+     * {@code integrity-protected} parameter it inserts (TS 24.229 §5.2.2.1 step 4B removes the
+     * UE's value, §5.2.2.2 step 1 / §5.2.2.3 step 1 insert the P-CSCF's own). The parameter is
+     * not part of the digest computation (RFC 3310 §3.2), so appending it keeps the response.
+     */
+    public static String withIntegrity(String authorization, String value) {
+        return authorization == null ? null : authorization + ", integrity-protected=" + value;
+    }
+
     /** RFC 3310 / RFC 2617 Authorization (qop=auth) answering {@code nonce} with {@code res}. */
     public static String authorization(String username, String realm, String uri, String nonce, byte[] res) {
         String nc = "00000001";

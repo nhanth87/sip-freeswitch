@@ -68,7 +68,7 @@ public class DialogOwnerStore {
             return;
         }
         cache = cluster.cache(ElisaInfinispanManager.CACHE_DIALOG_OWNERS);
-        LOG.info("DialogOwnerStore ready mode=%s node=%s", cluster.modeLabel(), localNodeId);
+        LOG.info("DialogOwnerStore ready mode={} node={}", cluster.modeLabel(), localNodeId);
     }
 
     @PreDestroy

@@ -2,6 +2,7 @@ package et.epc.hss.sbbs;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.microjainslee.api.OutboundCommand;
 import com.microjainslee.api.RaCommandPort;
@@ -33,7 +34,7 @@ import org.junit.jupiter.api.Test;
 
 /**
  * H-R2: a throwing repository, a bad AUTS / missing RAND on S6a AIR, or an unknown S6a
- * command still emits exactly one answer (5012, or 4181 for AUTS) with the request's
+ * command still emits exactly one answer (5012, or 4181 for AUTS on S6a) with the request's
  * hop-by-hop / end-to-end ids.
  */
 class HssSbbCatchAllTest {
@@ -146,10 +147,21 @@ class HssSbbCatchAllTest {
         sent.clear();
         failing.onEvent(req(HssSbb.CX, 303, Map.of(S6aAvp.USER_NAME, IMSI.digits())), null);
         SendDiameterAnswer ans = (SendDiameterAnswer) sent.get(sent.size() - 1);
-        assertEquals(5012L, ans.resultCode());
+        assertEquals(0L, ans.resultCode(),
+                "TS 29.229 §6.2: Cx-defined 5012 uses Experimental-Result, not base Result-Code");
         assertEquals(HssSbb.CX, ans.applicationId());
         assertEquals(0xAABBL, ans.hopByHopId());
         assertEquals(0xCCDDL, ans.endToEndId());
+        assertTrue(ans.avpsStructured().stream().anyMatch(a -> a.code() == 260),
+                "TS 29.229 §6.1 answer requires Vendor-Specific-Application-Id");
+        assertTrue(ans.avpsStructured().stream().anyMatch(a -> a.code() == CxAvp.AUTH_SESSION_STATE),
+                "TS 29.229 §6.1 answer requires Auth-Session-State");
+        long exp = ans.avpsStructured().stream().filter(a -> a.code() == CxAvp.EXPERIMENTAL_RESULT)
+                .findFirst().orElseThrow().children().stream()
+                .filter(a -> a.code() == CxAvp.EXPERIMENTAL_RESULT_CODE)
+                .findFirst().orElseThrow().asUnsigned32();
+        assertEquals(5012L, exp,
+                "TS 29.229 §6.2.2.12 / §6.2: 5012 is Cx-defined so Experimental-Result (RFC 6733 names same value but Cx §6.2 governs)");
     }
 
     @Test
@@ -173,28 +185,76 @@ class HssSbbCatchAllTest {
         et.epc.crypto.Milenage.Result macSource =
                 et.epc.crypto.Milenage.compute(ki, opc, rand, sqnMs, amfStar);
         byte[] auts = Bytes.concat(Bytes.xor(sqnMs, aksSource.aks()), macSource.macS());
-        String randAutsHex = Bytes.toHex(Bytes.concat(rand, auts));
+        byte[] randAuts = Bytes.concat(rand, auts);
+        heap.setImsScscf(IMSI, "sip:scscf.ims.lab:5060");
         List<DiameterAvp> structured = List.of(DiameterAvp.grouped3gpp(CxAvp.SIP_AUTH_DATA_ITEM,
-                List.of(DiameterAvp.utf8(CxAvp.SIP_AUTHORIZATION, DiameterAvp.VENDOR_3GPP,
-                        randAutsHex, true))));
-        sbb.onEvent(reqStructured(HssSbb.CX, 303, Map.of(S6aAvp.USER_NAME, IMSI.digits()),
-                structured), null);
-        assertEquals(2001L, last().resultCode());
+                List.of(DiameterAvp.octets(CxAvp.SIP_AUTHORIZATION, DiameterAvp.VENDOR_3GPP,
+                        randAuts, true))));
+        sbb.onEvent(reqStructured(HssSbb.CX, 303, Map.of(S6aAvp.USER_NAME, IMSI.digits(),
+                CxAvp.SERVER_NAME, "sip:scscf.ims.lab:5060"), structured), null);
+        SendDiameterAnswer answer = last();
+        assertEquals(2001L, answer.resultCode(), "successful MAA uses base DIAMETER_SUCCESS");
+        assertTrue(answer.avpsStructured().stream().anyMatch(a -> a.code() == CxAvp.SIP_AUTH_DATA_ITEM),
+                "accepted resynchronization returns fresh authentication vectors");
+        assertTrue(answer.avpsStructured().stream().noneMatch(a -> a.code() == CxAvp.EXPERIMENTAL_RESULT));
     }
 
     @Test
-    void cxMarBadAutsAnswers4181Experimental() {
+    void cxMarBadAutsAnswersUnableToComply() {
         byte[] bad = new byte[30];
+        heap.setImsScscf(IMSI, "sip:scscf.ims.lab:5060");
         List<DiameterAvp> structured = List.of(DiameterAvp.grouped3gpp(CxAvp.SIP_AUTH_DATA_ITEM,
-                List.of(DiameterAvp.utf8(CxAvp.SIP_AUTHORIZATION, DiameterAvp.VENDOR_3GPP,
-                        Bytes.toHex(bad), true))));
-        sbb.onEvent(reqStructured(HssSbb.CX, 303, Map.of(S6aAvp.USER_NAME, IMSI.digits()),
-                structured), null);
+                List.of(DiameterAvp.octets(CxAvp.SIP_AUTHORIZATION, DiameterAvp.VENDOR_3GPP,
+                        bad, true))));
+        sbb.onEvent(reqStructured(HssSbb.CX, 303, Map.of(S6aAvp.USER_NAME, IMSI.digits(),
+                CxAvp.SERVER_NAME, "sip:scscf.ims.lab:5060"), structured), null);
         SendDiameterAnswer ans = last();
-        assertEquals(0L, ans.resultCode(), "4181 leaves as Experimental-Result, no Result-Code");
-        DiameterAvp exp = ans.avpsStructured().stream()
-                .filter(a -> a.code() == 297).findFirst().orElseThrow();
-        assertEquals(4181L, exp.children().stream().filter(c -> c.code() == 298).findFirst()
-                .orElseThrow().asUnsigned32());
+        assertEquals(0L, ans.resultCode(),
+                "TS 29.229 §6.2: Cx-defined 5012 uses Experimental-Result, not base Result-Code");
+        long exp = ans.avpsStructured().stream().filter(a -> a.code() == CxAvp.EXPERIMENTAL_RESULT)
+                .findFirst().orElseThrow().children().stream()
+                .filter(a -> a.code() == CxAvp.EXPERIMENTAL_RESULT_CODE)
+                .findFirst().orElseThrow().asUnsigned32();
+        assertEquals(CxAvp.UNABLE_TO_COMPLY, exp,
+                "TS 29.228 §6.3.1 resync failure -> 5012; TS 29.229 §6.2.2.12 carries it in Experimental-Result");
+        assertTrue(ans.avpsStructured().stream().noneMatch(a -> a.code() == CxAvp.SIP_AUTH_DATA_ITEM
+                || a.code() == CxAvp.SIP_AUTHENTICATE || a.code() == CxAvp.SIP_AUTHORIZATION
+                || a.code() == CxAvp.CONFIDENTIALITY_KEY || a.code() == CxAvp.INTEGRITY_KEY),
+                "failed resynchronization must not leak authentication information");
+    }
+
+    /** TS 29.228 §6.1.1.1 lines 938-946 and §6.3.1 lines 2349-2356: wire errors, not success. */
+    @Test
+    void mismatchedImpiImpuOnUarMarAndSarIsExperimental5002() throws Exception {
+        HeapHssRepository records = new HeapHssRepository();
+        Imsi bobImsi = new Imsi("001010000000002");
+        records.save(new SubscriberRecord(new SubscriberProfile(IMSI, "1111111111", true, HOME,
+                List.of(ApnConfig.internet()), "internet", QosProfile.pilotDefault(), 0), 0));
+        records.save(new SubscriberRecord(new SubscriberProfile(bobImsi, "2222222222", true, HOME,
+                List.of(ApnConfig.internet()), "internet", QosProfile.pilotDefault(), 0), 0));
+        records.saveImsIdentity(IMSI, "impi-a@ims.lab", List.of("sip:public-a@ims.lab"), "{}");
+        records.saveImsIdentity(bobImsi, "impi-b@ims.lab", List.of("sip:public-b@ims.lab"), "{}");
+        HssSbb.$Concrete target = withRepo(this, records);
+        Map<Integer, String> pair = Map.of(
+                CxAvp.USER_NAME, "impi-a@ims.lab",
+                CxAvp.PUBLIC_IDENTITY, "sip:public-b@ims.lab",
+                CxAvp.SERVER_NAME, "sip:scscf.ims.lab:5060");
+
+        for (int command : List.of(300, 301, 303)) {
+            sent.clear();
+            target.onEvent(req(HssSbb.CX, command, pair), null);
+            SendDiameterAnswer answer = last();
+            assertEquals(command, answer.commandCode());
+            assertEquals(0L, answer.resultCode());
+            DiameterAvp result = answer.avpsStructured().stream()
+                    .filter(a -> a.code() == CxAvp.EXPERIMENTAL_RESULT).findFirst().orElseThrow();
+            assertEquals(CxAvp.VENDOR_ID_3GPP, result.children().stream()
+                    .filter(a -> a.code() == CxAvp.VENDOR_ID).findFirst().orElseThrow().asUnsigned32());
+            assertEquals(CxAvp.ERROR_IDENTITIES_DONT_MATCH, result.children().stream()
+                    .filter(a -> a.code() == CxAvp.EXPERIMENTAL_RESULT_CODE)
+                    .findFirst().orElseThrow().asUnsigned32());
+            assertTrue(answer.avpsStructured().stream().noneMatch(a -> a.code() == CxAvp.SIP_AUTH_DATA_ITEM),
+                    "mismatch command " + command + " cannot expose vectors");
+        }
     }
 }

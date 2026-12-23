@@ -10,16 +10,21 @@ import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
-/** IPv4/IPv6 pool. Allocation is durable-checkpointed by the caller, not on GTP-U. */
+/**
+ * IPv4/IPv6 pool, one address per PDN connection: the slot is keyed by the IMSI
+ * and the EBI of the connection's default bearer (TS 29.274 §7.2.1), so a UE
+ * with an {@code internet} and an {@code ims} connection gets two addresses.
+ * Allocation is durable-checkpointed by the caller, not on GTP-U.
+ */
 public final class Ipam {
 
     private final AtomicInteger nextHost = new AtomicInteger(2);
-    private final ConcurrentHashMap<String, UeAddresses> byImsi = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, UeAddresses> byConnection = new ConcurrentHashMap<>();
     private final byte[] prefix = {(byte) 10, 64, 0, 0};
 
-    public UeAddresses allocate(Imsi imsi, PdnType type) {
+    public UeAddresses allocate(Imsi imsi, int ebi, PdnType type) {
         Objects.requireNonNull(imsi);
-        return byImsi.computeIfAbsent(imsi.digits(), k -> {
+        return byConnection.computeIfAbsent(key(imsi, ebi), k -> {
             try {
                 int host = nextHost.getAndIncrement();
                 Inet4Address v4 = null;
@@ -44,11 +49,16 @@ public final class Ipam {
         });
     }
 
-    public void release(Imsi imsi) {
-        byImsi.remove(imsi.digits());
+    /** Free the address of one PDN connection (the other connections of the UE keep theirs). */
+    public void release(Imsi imsi, int ebi) {
+        byConnection.remove(key(imsi, ebi));
     }
 
     public int size() {
-        return byImsi.size();
+        return byConnection.size();
+    }
+
+    private static String key(Imsi imsi, int ebi) {
+        return imsi.digits() + "/" + ebi;
     }
 }

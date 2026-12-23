@@ -35,7 +35,12 @@ public class FsPairRegistry {
     @ConfigProperty(name = "sf.esl.port", defaultValue = "8021")
     int fallbackPort;
 
-    @ConfigProperty(name = "sf.esl.password", defaultValue = "ClueCon")
+    /**
+     * W15: no default ESL password. The value must arrive from {@code SF_ESL_PASSWORD}
+     * (checked at start by {@code et.elisa.bootstrap.StartupSecrets} on S-CSCF nodes);
+     * a blank value here means the RA must fail its login visibly, never a public default.
+     */
+    @ConfigProperty(name = "sf.esl.password", defaultValue = "")
     String fallbackPassword;
 
     private volatile boolean memoryOnly;
@@ -61,9 +66,11 @@ public class FsPairRegistry {
         if (this.fallbackPort <= 0) {
             this.fallbackPort = 8021;
         }
-        if (this.fallbackPassword == null || this.fallbackPassword.isBlank()) {
-            this.fallbackPassword = "ClueCon";
+        // Unit-test catalog: never invent a password — a blank one fails ESL auth visibly.
+        if (this.fallbackPassword == null) {
+            this.fallbackPassword = "";
         }
+        this.fallbackPassword = et.elisa.bootstrap.StartupSecrets.clean(this.fallbackPassword);
         this.memoryThisNode = thisNode == null ? List.of() : List.copyOf(thisNode);
         Map<String, EslTarget> catalog = new LinkedHashMap<>();
         for (EslTarget t : memoryThisNode) {
@@ -99,7 +106,7 @@ public class FsPairRegistry {
         }
         if (out.isEmpty()) {
             out.add(new EslTarget("fallback", fallbackHost, fallbackPort, fallbackPassword, 0));
-            LOG.debug("fs_pair empty for node=%s — using props %s:%d", nodeId, fallbackHost, fallbackPort);
+            LOG.debug("fs_pair empty for node={} — using props {}:{}", nodeId, fallbackHost, fallbackPort);
         }
         return out;
     }

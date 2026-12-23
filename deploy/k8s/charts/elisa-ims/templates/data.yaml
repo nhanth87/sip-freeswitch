@@ -99,7 +99,9 @@ spec:
             - --listening-port=3478
             - --fingerprint
             - --lt-cred-mech
-            - --user=$(TURN_USER):$(TURN_PASS)
+            {{- /* S17: Elisa issues coturn REST credentials; validate them with the same secret. */}}
+            - --use-auth-secret
+            - --static-auth-secret=$(TURN_PASS)
             - --realm={{ .Values.coturn.realm }}
             - --no-cli
             - --no-tls

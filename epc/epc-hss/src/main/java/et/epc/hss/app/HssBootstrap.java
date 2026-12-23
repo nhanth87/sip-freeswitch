@@ -5,6 +5,8 @@ import et.epc.hss.CxService;
 import et.epc.hss.HeapHssRepository;
 import et.epc.hss.HeapSecretStore;
 import et.epc.hss.HlrAuthService;
+import et.epc.hss.HlrLocationService;
+import et.epc.hss.HlrRepository;
 import et.epc.hss.HssRepository;
 import et.epc.hss.HssService;
 import et.epc.hss.JdbcHssRepository;
@@ -65,11 +67,21 @@ public final class HssBootstrap {
      */
     public static Services durable(PlmnId homePlmn, DataSource ds, String kekHex,
                                    MmeAllowlist allowlist, Collection<PlmnId> allowedServingPlmns) {
+        return durable(homePlmn, ds, kekHex, allowlist, allowedServingPlmns, "");
+    }
+
+    /**
+     * Durable path with the HLR number used in MAP UpdateLocation responses
+     * (TS 29.002 §8.1.2.3).
+     */
+    public static Services durable(PlmnId homePlmn, DataSource ds, String kekHex,
+                                   MmeAllowlist allowlist, Collection<PlmnId> allowedServingPlmns,
+                                   String hlrNumber) {
         Objects.requireNonNull(ds, "epc-hss durable path requires a DataSource");
         String kek = (kekHex == null || kekHex.isBlank()) ? DEFAULT_KEK_HEX : kekHex;
         JdbcHssRepository repo = new JdbcHssRepository(ds);
         JdbcSecretStore secrets = new JdbcSecretStore(ds, kek);
-        return services(homePlmn, ds, repo, secrets, allowlist, allowedServingPlmns, "postgres");
+        return services(homePlmn, ds, repo, secrets, allowlist, allowedServingPlmns, "postgres", hlrNumber);
     }
 
     /** Heap fallback for R&amp;D / unit tests — no DB opened. */
@@ -85,8 +97,14 @@ public final class HssBootstrap {
     /** Heap fallback with an MME allowlist and a Nudm-UEAU serving-network allowlist. */
     public static Services heap(PlmnId homePlmn, MmeAllowlist allowlist,
                                 Collection<PlmnId> allowedServingPlmns) {
+        return heap(homePlmn, allowlist, allowedServingPlmns, "");
+    }
+
+    /** Heap fallback with the HLR number used in MAP UpdateLocation responses. */
+    public static Services heap(PlmnId homePlmn, MmeAllowlist allowlist,
+                                Collection<PlmnId> allowedServingPlmns, String hlrNumber) {
         return services(homePlmn, null, new HeapHssRepository(), new HeapSecretStore(),
-                allowlist, allowedServingPlmns, "heap (R&D)");
+                allowlist, allowedServingPlmns, "heap (R&D)", hlrNumber);
     }
 
     /**
@@ -115,10 +133,20 @@ public final class HssBootstrap {
     public static Services wire(PlmnId homePlmn, String jdbcUrl, String user, String password,
                                 String kekHex, MmeAllowlist allowlist,
                                 Collection<PlmnId> allowedServingPlmns) {
+        return wire(homePlmn, jdbcUrl, user, password, kekHex, allowlist, allowedServingPlmns, "");
+    }
+
+    /**
+     * As {@link #wire(PlmnId, String, String, String, String, MmeAllowlist, Collection)}, plus the
+     * HLR number ({@code hss.ss7.hlr-number}) used in MAP UpdateLocation responses.
+     */
+    public static Services wire(PlmnId homePlmn, String jdbcUrl, String user, String password,
+                                String kekHex, MmeAllowlist allowlist,
+                                Collection<PlmnId> allowedServingPlmns, String hlrNumber) {
         if (jdbcUrl == null || jdbcUrl.isBlank()) {
             LOG.info("epc-hss bootstrap: no hss.jdbc.url -> heap fallback (R&D mode), "
                     + "mme.allowlist.enabled={}", allowlist.enabled());
-            return heap(homePlmn, allowlist, allowedServingPlmns);
+            return heap(homePlmn, allowlist, allowedServingPlmns, hlrNumber);
         }
         requirePostgres(jdbcUrl);
         PGSimpleDataSource ds = new PGSimpleDataSource();
@@ -130,7 +158,7 @@ public final class HssBootstrap {
             ds.setPassword(password);
         }
         runMigrations(ds);
-        return durable(homePlmn, ds, kekHex, allowlist, allowedServingPlmns);
+        return durable(homePlmn, ds, kekHex, allowlist, allowedServingPlmns, hlrNumber);
     }
 
     /** Apply the standalone epc-hss schemas via Flyway on the {@code epc} datasource. */
@@ -150,15 +178,26 @@ public final class HssBootstrap {
      */
     private static Services services(PlmnId homePlmn, DataSource ds, HssRepository repo,
                                      SecretStore secrets, MmeAllowlist allowlist,
-                                     Collection<PlmnId> allowedServingPlmns, String mode) {
+                                     Collection<PlmnId> allowedServingPlmns, String mode,
+                                     String hlrNumber) {
         HssService hss = new HssService(repo, secrets, homePlmn,
                 allowlist == null ? MmeAllowlist.disabled() : allowlist, DEFAULT_MME_REALM);
         CxService cx = new CxService(repo, secrets);
         HlrAuthService hlr = new HlrAuthService(repo, secrets);
+        HlrLocationService hlrLocation = new HlrLocationService(repo, hlrRepository(repo), hlrNumber);
         UeauService ueau = new UeauService(repo, secrets,
                 allowedServingPlmns == null ? List.of() : allowedServingPlmns);
         boolean durable = repo instanceof JdbcHssRepository;
-        return new Services(ds, repo, secrets, hss, cx, hlr, ueau, durable, mode);
+        return new Services(ds, repo, secrets, hss, cx, hlr, hlrLocation, ueau, durable, mode);
+    }
+
+    /** The MAP HLR view of the same subscriber store; every product repository implements it. */
+    private static HlrRepository hlrRepository(HssRepository repo) {
+        if (repo instanceof HlrRepository hlr) {
+            return hlr;
+        }
+        throw new IllegalStateException("repository " + repo.getClass().getSimpleName()
+                + " has no MAP HLR view (HlrRepository)");
     }
 
     private static void requirePostgres(String jdbcUrl) {
@@ -181,7 +220,8 @@ public final class HssBootstrap {
 
     /** The services wired by a bootstrap run: one per HSS face, all on one AuC. */
     public record Services(DataSource dataSource, HssRepository repo, SecretStore secrets,
-                           HssService hss, CxService cx, HlrAuthService hlr, UeauService ueau,
+                           HssService hss, CxService cx, HlrAuthService hlr,
+                           HlrLocationService hlrLocation, UeauService ueau,
                            boolean durable, String mode) {
 
         public Services {
@@ -190,6 +230,7 @@ public final class HssBootstrap {
             Objects.requireNonNull(hss);
             Objects.requireNonNull(cx);
             Objects.requireNonNull(hlr);
+            Objects.requireNonNull(hlrLocation);
             Objects.requireNonNull(ueau);
         }
 

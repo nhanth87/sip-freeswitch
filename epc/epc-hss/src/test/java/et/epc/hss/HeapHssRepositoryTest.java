@@ -60,6 +60,19 @@ class HeapHssRepositoryTest {
     }
 
     @Test
+    void setEnabledFlipsTheFlagAndKeepsRegistrationState() {
+        repo.save(new SubscriberRecord(profile(), 0));
+        repo.setImpuRegState(IMSI, "REGISTERED", "sip:scscf.ims.lab:5060");
+        repo.setEnabled(IMSI, false);
+        SubscriberRecord rec = repo.find(IMSI).orElseThrow();
+        assertFalse(rec.profile().enabled());
+        assertEquals("REGISTERED", rec.impuRegState());
+        assertEquals("sip:scscf.ims.lab:5060", rec.scscfUri());
+        repo.setEnabled(IMSI, true);
+        assertTrue(repo.find(IMSI).orElseThrow().profile().enabled());
+    }
+
+    @Test
     void reserveSqnUnknownThrows() {
         assertThrows(IllegalArgumentException.class, () -> repo.reserveSqn(IMSI));
     }
@@ -71,6 +84,72 @@ class HeapHssRepositoryTest {
         assertEquals(7, repo.find(IMSI).orElseThrow().sqn());
         repo.forceSqn(IMSI, 3);
         assertEquals(7, repo.find(IMSI).orElseThrow().sqn());
+    }
+
+    /**
+     * W6 bug 5: every mutator must write the stored row. With APN profile rows,
+     * {@code find()} returns a rebuilt overlay copy, so mutating that copy loses the write.
+     */
+    @Test
+    void mutationsSurviveTheApnProfileOverlay() {
+        repo.save(new SubscriberRecord(profile(), 0));
+        repo.upsertApnProfile(IMSI, ApnConfig.internet(), 0, true);
+
+        repo.setServingMme(IMSI, "mme.a");
+        repo.setImsScscf(IMSI, "sip:scscf.ims.lab:5060");
+        repo.saveImsIdentity(IMSI, "alice@ims.lab", List.of("sip:alice@ims.lab"), "{}");
+        repo.setImpuRegState(IMSI, "REGISTERED", "sip:scscf.ims.lab:5060");
+        repo.setEnabled(IMSI, false);
+
+        SubscriberRecord rec = repo.find(IMSI).orElseThrow();
+        assertEquals("mme.a", rec.servingMmeHost());
+        assertEquals("sip:scscf.ims.lab:5060", rec.imsScscfUri());
+        assertEquals("alice@ims.lab", rec.impi());
+        assertEquals(List.of("sip:alice@ims.lab"), rec.impus());
+        assertEquals("REGISTERED", rec.impuRegState());
+        assertEquals("sip:scscf.ims.lab:5060", rec.scscfUri());
+        assertFalse(rec.profile().enabled());
+        assertEquals(1, rec.profile().apns().size(), "the APN profile rows are still there");
+        assertEquals("internet", rec.profile().apns().get(0).apn());
+    }
+
+    @Test
+    void setPurgedSurvivesTheApnProfileOverlay() {
+        repo.save(new SubscriberRecord(profile(), 0));
+        repo.upsertApnProfile(IMSI, ApnConfig.internet(), 0, false);
+        repo.setPurged(IMSI, true);
+        assertTrue(repo.find(IMSI).orElseThrow().purged());
+        assertEquals(1, repo.find(IMSI).orElseThrow().profile().apns().size());
+    }
+
+    /**
+     * P1-26 route fields are part of the stored row: an APN overlay and a
+     * {@code setEnabled} rebuild must not drop the Origin-Host/Realm that RTR/PPR
+     * addressing needs (TS 29.228 §6.3.1 step 5, §8.1.1).
+     */
+    @Test
+    void scscfRouteSurvivesTheApnProfileOverlayAndSetEnabled() {
+        repo.save(new SubscriberRecord(profile(), 0));
+        repo.upsertApnProfile(IMSI, ApnConfig.internet(), 0, true);
+        repo.setScscfRoute(IMSI, new HssRepository.ScscfRoute(
+                "sip:scscf-a.ims.lab:5060", "scscf-a-peer.ims.lab", "realm-a"));
+
+        HssRepository.ScscfRoute viaFind = routeOf(repo.find(IMSI).orElseThrow());
+        assertEquals("scscf-a-peer.ims.lab", viaFind.destinationHost());
+        assertEquals("realm-a", viaFind.destinationRealm());
+
+        repo.setEnabled(IMSI, false);
+        HssRepository.ScscfRoute afterRebuild = routeOf(repo.find(IMSI).orElseThrow());
+        assertEquals("sip:scscf-a.ims.lab:5060", afterRebuild.name());
+        assertEquals("scscf-a-peer.ims.lab", afterRebuild.destinationHost(),
+                "setEnabled rebuilds the record and must keep the route");
+        assertEquals("realm-a", afterRebuild.destinationRealm());
+        assertEquals(1, repo.find(IMSI).orElseThrow().profile().apns().size(),
+                "the APN profile rows are still there");
+    }
+
+    private static HssRepository.ScscfRoute routeOf(SubscriberRecord rec) {
+        return new HssRepository.ScscfRoute(rec.imsScscfUri(), rec.scscfOriginHost(), rec.scscfOriginRealm());
     }
 
     @Test

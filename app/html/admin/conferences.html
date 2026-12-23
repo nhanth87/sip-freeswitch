@@ -5,9 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <title>ELISA Conferences</title>
   <script>(function(){try{var t=localStorage.getItem('sf-theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);else document.documentElement.setAttribute('data-theme','dark')}catch(e){document.documentElement.setAttribute('data-theme','dark')}})()</script>
-  <link rel="preconnect" href="https://fonts.googleapis.com"/>
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
-  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600;9..40,700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet"/>
   <link rel="stylesheet" href="/admin/static/admin.css"/>
   <script src="/admin/static/htmx.min.js"></script>
   <script defer src="/admin/static/sf-shell.js"></script>
@@ -15,7 +12,7 @@
   
 </head>
 <body class="sf-app" x-data="sfShell()">
-<div class="sf-layout" :class="{{'rail-collapsed': railCollapsed, 'rail-open': mobileOpen}}">
+<div class="sf-layout" :class="{'rail-collapsed': railCollapsed, 'rail-open': mobileOpen}">
   {{NAV_RAIL}}
   <div class="sf-content">
     <div class="sf-topbar">
@@ -26,8 +23,10 @@
       <div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap">{{AUTH_NAV}}</div>
     </div>
     <main class="sf-main">
+      <div class="notice-slot">{{SUCCESS_BANNER}}{{NOTICE}}</div>
 
 <p class="eyebrow">Management</p><div class="ops-section-indent"><h1>Conferences</h1>
+<p class="hint">Inventory only: this page lists <code class="mono">sf_conference_profile</code> rows. There is no create/edit/control or live conference command in this console.</p>
 <div class="table-wrap" style="margin-top:1rem" hx-get="/admin/partial/conference-rows" hx-trigger="load" hx-swap="innerHTML">Loading…</div></div>
     </main>
   </div>

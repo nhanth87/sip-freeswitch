@@ -88,16 +88,16 @@ public class EslFailoverService {
                 if (t.fsNodeId().equals(active) && targets.size() > 1) {
                     continue;
                 }
-                LOG.warn("ESL failover attempting fsNode=%s %s:%d", t.fsNodeId(), t.host(), t.port());
+                LOG.warn("ESL failover attempting fsNode={} {}:{}", t.fsNodeId(), t.host(), t.port());
                 try {
                     bridge.rebind(t);
                     cursor.set((start + i + 1) % targets.size());
                     if (bridge.live()) {
-                        LOG.info("ESL failover ok fsNode=%s", t.fsNodeId());
+                        LOG.info("ESL failover ok fsNode={}", t.fsNodeId());
                         return;
                     }
                 } catch (Exception e) {
-                    LOG.warn("ESL failover failed fsNode=%s", t.fsNodeId(), e);
+                    LOG.warn("ESL failover failed fsNode={}", t.fsNodeId(), e);
                 }
             }
             LOG.warn("ESL failover: no live target in pair list");
@@ -110,18 +110,18 @@ public class EslFailoverService {
     private void retryPinnedHome(String fsNodeId) {
         Optional<FsPairRegistry.EslTarget> home = pairs.targetByFsNodeId(fsNodeId);
         if (home.isEmpty()) {
-            LOG.warn("R9 pinned home FS unknown fsNode=%s eslLive=false", fsNodeId);
+            LOG.warn("R9 pinned home FS unknown fsNode={} eslLive=false", fsNodeId);
             return;
         }
         FsPairRegistry.EslTarget t = home.get();
-        LOG.warn("R9 retry pinned home FS fsNode=%s %s:%d", t.fsNodeId(), t.host(), t.port());
+        LOG.warn("R9 retry pinned home FS fsNode={} {}:{}", t.fsNodeId(), t.host(), t.port());
         try {
             bridge.rebind(t);
         } catch (Exception e) {
-            LOG.warn("R9 pinned home retry failed fsNode=%s", t.fsNodeId(), e);
+            LOG.warn("R9 pinned home retry failed fsNode={}", t.fsNodeId(), e);
         }
         if (!bridge.live()) {
-            LOG.warn("R9 home FS still down fsNode=%s eslLive=false — not moving RTP", t.fsNodeId());
+            LOG.warn("R9 home FS still down fsNode={} eslLive=false — not moving RTP", t.fsNodeId());
         }
     }
 }

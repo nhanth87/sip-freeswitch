@@ -1,0 +1,14 @@
+<div class="epc-list-head hint mono">node {{NODE}} · total {{TOTAL}} · limit {{LIMIT}} · offset {{OFFSET}}
+  <span class="epc-pager">
+    {{PREV}}
+    {{NEXT}}
+  </span>
+</div>
+{{EMPTY}}
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>IMSI</th><th>MSISDN</th><th>enabled</th><th>default APN</th><th>purged</th>
+      <th>serving MME</th><th>IMPU state</th></tr></thead>
+    <tbody>{{ROWS}}</tbody>
+  </table>
+</div>

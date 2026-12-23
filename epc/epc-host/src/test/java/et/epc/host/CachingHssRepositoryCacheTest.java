@@ -75,6 +75,7 @@ class CachingHssRepositoryCacheTest {
         @Override public void forceSqn(Imsi imsi, long next) { heap.forceSqn(imsi, next); }
         @Override public void setServingMme(Imsi imsi, String host) { heap.setServingMme(imsi, host); }
         @Override public void setPurged(Imsi imsi, boolean purged) { heap.setPurged(imsi, purged); }
+        @Override public void setEnabled(Imsi imsi, boolean enabled) { heap.setEnabled(imsi, enabled); }
         @Override public void setImsScscf(Imsi imsi, String uri) { heap.setImsScscf(imsi, uri); }
         @Override public Optional<SubscriberRecord> findByImpi(String impi) { return heap.findByImpi(impi); }
         @Override public Optional<SubscriberRecord> findByImpu(String impu) {

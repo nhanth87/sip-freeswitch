@@ -16,7 +16,11 @@
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <maven.compiler.release>25</maven.compiler.release>
     <quarkus.platform.version>3.37.3</quarkus.platform.version>
-    <microjainslee.version>1.2.2-SNAPSHOT</microjainslee.version>
+    <microjainslee.version>1.2.4-SNAPSHOT</microjainslee.version>
+    <!-- two-leg dialogs, CANCEL, PRACK, UPDATE, INFO: micro-jainslee vendor-ras/ra-sip-servlet -->
+    <ra-sip-servlet.version>1.2.4-p1-SNAPSHOT</ra-sip-servlet.version>
+    <!-- Cx Experimental-Result encoding + uncorrelated-answer discard: w38 ra-diameter -->
+    <ra-diameter.version>1.2.4-p1-SNAPSHOT</ra-diameter.version>
     <surefire.version>3.5.4</surefire.version>
     <enforcer.plugin.version>3.5.0</enforcer.plugin.version>
     <!-- Log4j2-only policy (owner mandate 2026-08-26): one version family for
@@ -114,6 +118,15 @@
       <groupId>io.quarkus</groupId>
       <artifactId>quarkus-flyway</artifactId>
     </dependency>
+    <!-- TTL reload of the SIP-ingress ACL snapshot (S12): the same 2 s cadence as the
+         other hot caches, on a worker thread instead of the SBB event thread. -->
+    <dependency>
+      <groupId>io.quarkus</groupId>
+      <artifactId>quarkus-scheduler</artifactId>
+      <exclusions>
+        <exclusion><groupId>org.jboss.slf4j</groupId><artifactId>slf4j-jboss-logmanager</artifactId></exclusion>
+      </exclusions>
+    </dependency>
     <dependency>
       <groupId>com.microjainslee</groupId>
       <artifactId>jainslee-core</artifactId>
@@ -163,12 +176,12 @@
     <dependency>
       <groupId>com.microjainslee</groupId>
       <artifactId>ra-sip-servlet</artifactId>
-      <version>${microjainslee.version}</version>
+      <version>${ra-sip-servlet.version}</version>
     </dependency>
     <dependency>
       <groupId>com.microjainslee</groupId>
       <artifactId>ra-diameter</artifactId>
-      <version>${microjainslee.version}</version>
+      <version>${ra-diameter.version}</version>
       <exclusions>
         <!-- Log4j2-only policy: jdiameter/sctp legacy log4j1 backends banned —
              their slf4j/log4j1 calls route into Log4j2 via the bridge jars. -->

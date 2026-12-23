@@ -6,6 +6,7 @@ import et.epc.api.Imsi;
 import et.epc.crypto.Auts;
 import et.epc.crypto.Bytes;
 import et.epc.crypto.Milenage;
+import et.epc.crypto.Sqn;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -56,9 +57,6 @@ public final class CxService {
     private final HssRepository repo;
     private final SecretStore secrets;
     private final ScscfPicker scscf;
-    /** Cx peer realm for server-initiated RTR/PPR emission; default ims.lab. */
-    private final String cxRealm;
-
     /** Server-initiated emission seam (RTR/PPR → S-CSCF); null keeps it inert. */
     private volatile DiameterSenderPort sender;
 
@@ -74,7 +72,6 @@ public final class CxService {
         this.repo = Objects.requireNonNull(repo);
         this.secrets = secrets;
         this.scscf = scscf != null ? scscf : DEFAULT_PICKER;
-        this.cxRealm = "ims.lab";
     }
 
     /** Attach the RA command-port bridge for server-initiated pushes. */
@@ -98,8 +95,12 @@ public final class CxService {
     }
 
     public CxResult uar(String impi, String impu, Map<Integer, String> serverCapabilities) {
-        SubscriberRecord rec = resolve(impi, impu);
-        if (rec == null || !rec.profile().enabled()) {
+        Resolved resolved = resolveForCx(impi, impu);
+        if (resolved.error() != 0) {
+            return CxResult.error(resolved.error());
+        }
+        SubscriberRecord rec = resolved.record();
+        if (!rec.profile().enabled()) {
             return CxResult.error(CxAvp.ERROR_USER_UNKNOWN);
         }
         String server = scscf.pick(rec, impu, serverCapabilities);
@@ -120,6 +121,33 @@ public final class CxService {
         return CxResult.of(result, avps, structured);
     }
 
+    private static final DiameterAvp VENDOR_SPECIFIC_APPLICATION_ID = DiameterAvp.grouped(260, 0L, true, List.of(
+            DiameterAvp.u32(CxAvp.VENDOR_ID, 0L, CxAvp.VENDOR_ID_3GPP, true),
+            DiameterAvp.u32(258, 0L, CxAvp.APPLICATION_ID, true)));
+
+    /**
+     * RAND and AUTS of a MAR (TS 29.229 §6.3.11: SIP-Authorization is RAND‖AUTS, binary, 30 octets).
+     *
+     * @return {@code {rand, auts}}; {@code {null, null}} without SIP-Authorization; {@code {null, value}} for a
+     *         value of another length, which {@link #mar} refuses
+     */
+    public static byte[][] resync(List<DiameterAvp> request) {
+        byte[] value = null;
+        for (DiameterAvp item : request == null ? List.<DiameterAvp>of() : request) {
+            if (item.code() == CxAvp.SIP_AUTH_DATA_ITEM) {
+                for (DiameterAvp leaf : item.children()) {
+                    if (leaf.code() == CxAvp.SIP_AUTHORIZATION) {
+                        value = leaf.asOctets() == null ? new byte[0] : leaf.asOctets();
+                    }
+                }
+            }
+        }
+        if (value == null || value.length != 30) {
+            return new byte[][] {null, value};
+        }
+        return new byte[][] {java.util.Arrays.copyOf(value, 16), java.util.Arrays.copyOfRange(value, 16, 30)};
+    }
+
     /**
      * MAR → MAA. Returns IMS AKA (not EPS) vectors: Milenage RES/CK/IK with the
      * AKAv1-MD5 digest scheme (TS 33.203 §6.1.2, RFC 3310 name
@@ -135,19 +163,37 @@ public final class CxService {
      * MAR → MAA with resync and multi-vector support.
      *
      * <ul>
-     *   <li>Resync (TS 29.228 §6.3.3, TS 33.203): when the MAR carries
-     *       SIP-Auth-Data-Item with SIP-Authorization = RAND‖AUTS, SQN_MS is recovered
-     *       with {@code Auts.recoverSqnMs} (MAC-S check) and adopted via
-     *       {@code forceSqn} before fresh vectors are reserved — mirroring the S6a AIR
-     *       resync. A present-but-invalid AUTS (wrong length or MAC-S failure) yields
-     *       Experimental-Result 4181 with no SQN consumed.</li>
-     *   <li>Multi-vector: {@code requestedItems} (SIP-Number-Auth-Items, TS 29.228
-     *       §6.1.7) is honored 1..MAX_AUTH_ITEMS; each vector reserves its own SQN.</li>
+     *   <li>Identity association (TS 29.228 §6.3.1 steps 1-3): both identities must exist and the
+     *       Public Identity must belong to the Private Identity's subscription, else
+     *       DIAMETER_ERROR_USER_UNKNOWN / DIAMETER_ERROR_IDENTITIES_DONT_MATCH.</li>
+     *   <li>Resync (TS 29.228 §6.3.1 step 4, TS 33.203 §6.1.3): the S-CSCF name in the request is
+     *       compared (SIP URI equality, RFC 3261 §19.1.4) with the name stored at the last MAR. A
+     *       mismatch is the clause's error case: DIAMETER_UNABLE_TO_COMPLY, no vector. When equal,
+     *       AUTS is processed as TS 33.102 §6.3.5 says (range check first, then verify, then reset).
+     *       A present-but-invalid AUTS yields DIAMETER_UNABLE_TO_COMPLY (TS 29.228 §6.3.1 last
+     *       paragraph) with no SQN consumed.</li>
+     *   <li>S-CSCF name (TS 29.228 §6.3.1 step 5, §8.1.1): the name and the Origin-Host/Realm of
+     *       the S-CSCF on this dialogue are stored durably for RTR/PPR addressing.</li>
+     *   <li>Multi-vector: {@code requestedItems} (SIP-Number-Auth-Items, TS 29.228 §6.1.7) is
+     *       honored 1..MAX_AUTH_ITEMS; each vector reserves its own SQN.</li>
      * </ul>
      */
     public CxResult mar(String impi, String impu, int requestedItems, byte[] resyncRand, byte[] resyncAuts) {
-        SubscriberRecord rec = resolve(impi, impu);
-        if (rec == null || !rec.profile().enabled()) {
+        return mar(impi, impu, null, null, null, requestedItems, resyncRand, resyncAuts);
+    }
+
+    /**
+     * MAR with the S-CSCF name (Server-Name) and the Diameter route of the S-CSCF that sent it
+     * (Origin-Host / Origin-Realm of the request, TS 29.228 §6.3.1 step 5 and §8.1.1).
+     */
+    public CxResult mar(String impi, String impu, String serverName, String originHost, String originRealm,
+                        int requestedItems, byte[] resyncRand, byte[] resyncAuts) {
+        Resolved resolved = resolveForCx(impi, impu);
+        if (resolved.error() != 0) {
+            return CxResult.error(resolved.error());
+        }
+        SubscriberRecord rec = resolved.record();
+        if (!rec.profile().enabled()) {
             return CxResult.error(CxAvp.ERROR_USER_UNKNOWN);
         }
         if (secrets == null) {
@@ -156,20 +202,49 @@ public final class CxService {
         byte[] ki = secrets.ki(rec.imsi());
         byte[] opc = secrets.opc(rec.imsi());
         byte[] amf = secrets.amf(rec.imsi());
-        if (resyncRand != null || resyncAuts != null) {
-            // Only the crypto check is 4181; a repository failure is not "bad AUTS" and goes
+        boolean resync = resyncRand != null || resyncAuts != null;
+        if (resync) {
+            // TS 29.228 §6.3.1 step 4: compare the received S-CSCF name with the stored one.
+            HssRepository.ScscfRoute stored = repo.scscfRoute(rec.imsi()).orElse(null);
+            if (serverName == null || serverName.isBlank() || stored == null
+                    || stored.name() == null || !sameScscfName(serverName, stored.name())) {
+                return CxResult.error(CxAvp.UNABLE_TO_COMPLY);
+            }
+            // Only the crypto check is caught here; a repository failure is not "bad AUTS" and goes
             // to the SBB catch-all (5012).
+            if (resyncRand == null || resyncRand.length != 16
+                    || resyncAuts == null || resyncAuts.length != 14) {
+                return CxResult.error(CxAvp.UNABLE_TO_COMPLY);
+            }
             long sqnMs;
             try {
-                if (resyncRand == null || resyncRand.length != 16
-                        || resyncAuts == null || resyncAuts.length != 14) {
-                    throw new IllegalArgumentException("bad MAR resync RAND/AUTS");
-                }
-                sqnMs = Auts.recoverSqnMs(ki, opc, resyncRand, resyncAuts);
+                sqnMs = concealedSqnMs(ki, opc, resyncRand, resyncAuts);
             } catch (RuntimeException badAuts) {
-                return CxResult.error(CxAvp.AUTHENTICATION_DATA_UNAVAILABLE);
+                return CxResult.error(CxAvp.UNABLE_TO_COMPLY);
             }
-            repo.forceSqn(rec.imsi(), sqnMs);
+            // TS 33.102 §6.3.5 step 2/3: when the next SQN_HE would be accepted by the USIM
+            // (Annex C.2), the HE continues at step 6 without verifying AUTS or resetting SQN.
+            if (!usimWouldAccept(Sqn.next(rec.sqn()), sqnMs)) {
+                long verified;
+                try {
+                    verified = Auts.recoverSqnMs(ki, opc, resyncRand, resyncAuts);
+                } catch (RuntimeException badAuts) {
+                    return CxResult.error(CxAvp.UNABLE_TO_COMPLY);
+                }
+                // Step 5: SQN_HE := SQN_MS (assignment, not a maximum).
+                repo.resetSqn(rec.imsi(), verified);
+                rec.resetSqn(verified);
+            }
+        }
+        // TS 29.228 §6.3.1 step 5: store the S-CSCF name, and the Diameter client address
+        // (§8.1.1) that RTR/PPR must be addressed to.
+        if (serverName != null && !serverName.isBlank()) {
+            HssRepository.ScscfRoute route =
+                    new HssRepository.ScscfRoute(serverName, originHost, originRealm);
+            repo.setScscfRoute(rec.imsi(), route);
+            rec.setImsScscfUri(route.name());
+            rec.setScscfOriginHost(route.originHost());
+            rec.setScscfOriginRealm(route.originRealm());
         }
         int n = Math.max(1, Math.min(MAX_AUTH_ITEMS, requestedItems));
         record ImsVector(byte[] rand, byte[] autn, byte[] res, byte[] ck, byte[] ik) {}
@@ -193,9 +268,7 @@ public final class CxService {
         avps.put(CxAvp.CONFIDENTIALITY_KEY, Bytes.toHex(first.ck()));
         avps.put(CxAvp.INTEGRITY_KEY, Bytes.toHex(first.ik()));
 
-        // Open5GS S-CSCF consumes the grouped SIP-Auth-Data-Item(612) with 3GPP-vendor leaves,
-        // not the flat map above.
-        String publicIdentity = username(impi, rec);
+        // TS 29.229 §6.1.8: the vectors travel in SIP-Auth-Data-Item, one per vector.
         List<DiameterAvp> structured = new ArrayList<>();
         for (int i = 0; i < vectors.size(); i++) {
             ImsVector v = vectors.get(i);
@@ -205,16 +278,17 @@ public final class CxService {
             }
             item.add(DiameterAvp.utf8(CxAvp.SIP_AUTHENTICATION_SCHEME, DiameterAvp.VENDOR_3GPP,
                     CxAvp.SCHEME_AKA_V1_MD5, true));
-            item.add(DiameterAvp.utf8(CxAvp.SIP_AUTHENTICATE, DiameterAvp.VENDOR_3GPP,
-                    Bytes.toHex(Bytes.concat(v.rand(), v.autn())), true));
-            item.add(DiameterAvp.utf8(CxAvp.SIP_AUTHORIZATION, DiameterAvp.VENDOR_3GPP,
-                    Bytes.toHex(v.res()), true));
+            item.add(DiameterAvp.octets(CxAvp.SIP_AUTHENTICATE, DiameterAvp.VENDOR_3GPP,
+                    Bytes.concat(v.rand(), v.autn()), true)); // binary, TS 29.229 §6.3.10
+            item.add(DiameterAvp.octets(CxAvp.SIP_AUTHORIZATION, DiameterAvp.VENDOR_3GPP,
+                    v.res(), true)); // binary XRES, §6.3.11
             item.add(DiameterAvp.octets(CxAvp.CONFIDENTIALITY_KEY, DiameterAvp.VENDOR_3GPP, v.ck(), true));
             item.add(DiameterAvp.octets(CxAvp.INTEGRITY_KEY, DiameterAvp.VENDOR_3GPP, v.ik(), true));
             structured.add(DiameterAvp.grouped3gpp(CxAvp.SIP_AUTH_DATA_ITEM, item));
         }
-        structured.add(DiameterAvp.utf8(CxAvp.PUBLIC_IDENTITY, DiameterAvp.VENDOR_3GPP,
-                publicIdentity, true));
+        if (impu != null && !impu.isBlank()) {
+            structured.add(DiameterAvp.utf8(CxAvp.PUBLIC_IDENTITY, DiameterAvp.VENDOR_3GPP, impu, true));
+        }
         // TS 29.229 §6.1.8: an MAA has no Server-Name — sent with the M-bit, a conforming
         // peer must reject the whole answer (Corsac did: every re-registration then failed).
         structured.add(DiameterAvp.u32(CxAvp.SIP_NUMBER_AUTH_ITEMS, DiameterAvp.VENDOR_3GPP, n, true));
@@ -228,30 +302,105 @@ public final class CxService {
     }
 
     public CxResult sar(String impi, String impu, String serverName, int assignmentType) {
-        SubscriberRecord rec = resolve(impi, impu);
-        if (rec == null || !rec.profile().enabled()) {
+        Resolved resolved = resolveForCx(impi, impu);
+        if (resolved.error() != 0) {
+            return CxResult.error(resolved.error());
+        }
+        SubscriberRecord rec = resolved.record();
+        if (!rec.profile().enabled()) {
             return CxResult.error(CxAvp.ERROR_USER_UNKNOWN);
         }
         applyAssignment(rec, serverName, assignmentType);
         LinkedHashMap<Integer, String> avps = new LinkedHashMap<>();
         put(avps, CxAvp.USER_NAME, username(impi, rec));
         put(avps, CxAvp.SERVER_NAME, rec.imsScscfUri());
-        put(avps, CxAvp.USER_DATA, rec.serviceProfileJson());
+        String userData = userDataXml(rec, impu);
+        put(avps, CxAvp.USER_DATA, userData);
 
-        // Open5GS S-CSCF expects Charging-Information(618) with the CCF names and
-        // Public-Identity — grouped, 3GPP vendor, consumed from structuredAvps.
         DiameterAvp charging = DiameterAvp.grouped3gpp(CxAvp.CHARGING_INFORMATION, List.of(
                 DiameterAvp.utf8(CxAvp.PRIMARY_CHARGING_COLLECTION_FUNCTION_NAME,
                         DiameterAvp.VENDOR_3GPP, PRIMARY_CCF, true),
                 DiameterAvp.utf8(CxAvp.SECONDARY_CHARGING_COLLECTION_FUNCTION_NAME,
                         DiameterAvp.VENDOR_3GPP, SECONDARY_CCF, true)));
-        String publicIdentity = impu != null && !impu.isBlank() ? impu : username(impi, rec);
+        // TS 29.229 §6.1.4: an SAA has no Public-Identity. Sent with the M-bit it makes a conforming S-CSCF
+        // drop the answer, and every registration ended in a timeout.
         List<DiameterAvp> structured = List.of(
                 DiameterAvp.enum32(CxAvp.AUTH_SESSION_STATE, 1L),
                 charging,
-                DiameterAvp.utf8(CxAvp.PUBLIC_IDENTITY, DiameterAvp.VENDOR_3GPP,
-                        publicIdentity, true));
+                DiameterAvp.octets(CxAvp.USER_DATA, DiameterAvp.VENDOR_3GPP,
+                        userData.getBytes(java.nio.charset.StandardCharsets.UTF_8), true));
         return CxResult.ok(avps, structured);
+    }
+
+    /**
+     * SAA User-Data (TS 29.228 Annex B): one {@code IMSSubscription} with the PrivateID,
+     * every IMPU of the subscription in one ServiceProfile (implicit registration set),
+     * the iFC of the provisioned service profile and the MSISDN extension.
+     *
+     * <p>A provisioned {@code serviceProfileJson} that already is XML is passed through
+     * unchanged. TS 29.228 has no MSISDN element, so it goes in the Extension point.</p>
+     */
+    String userDataXml(SubscriberRecord rec, String requestImpu) {
+        String provisioned = rec.serviceProfileJson();
+        if (provisioned != null && provisioned.trim().startsWith("<")) {
+            return provisioned.trim();
+        }
+        List<String> impus = rec.impus();
+        if (impus.isEmpty() && requestImpu != null && !requestImpu.isBlank()) {
+            impus = List.of(requestImpu);
+        }
+        StringBuilder sb = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+                .append("<IMSSubscription>");
+        String impi = rec.impi();
+        if (impi != null && !impi.isBlank()) {
+            sb.append("<PrivateID>").append(xmlEscape(impi)).append("</PrivateID>");
+        }
+        sb.append("<ServiceProfile>");
+        for (String impu : impus) {
+            sb.append("<PublicIdentity><Identity>").append(xmlEscape(impu))
+                    .append("</Identity></PublicIdentity>");
+        }
+        int priority = 0;
+        for (String as : asUris(provisioned)) {
+            sb.append("<InitialFilterCriteria><Priority>").append(priority++)
+                    .append("</Priority><ApplicationServer><ServerName>")
+                    .append(xmlEscape(as))
+                    .append("</ServerName></ApplicationServer></InitialFilterCriteria>");
+        }
+        sb.append("</ServiceProfile>");
+        String msisdn = rec.profile().msisdn();
+        if (msisdn != null && !msisdn.isBlank()) {
+            sb.append("<Extension><MSISDN>").append(xmlEscape(msisdn))
+                    .append("</MSISDN></Extension>");
+        }
+        return sb.append("</IMSSubscription>").toString();
+    }
+
+    /** SIP URIs of an iFC JSON ({@code {"as":[...]}}), in document order. */
+    static List<String> asUris(String ifcJson) {
+        if (ifcJson == null || ifcJson.isBlank()) {
+            return List.of();
+        }
+        String lower = ifcJson.toLowerCase(java.util.Locale.ROOT);
+        if (lower.contains("\"skip\"") && lower.contains("true")) {
+            return List.of();
+        }
+        java.util.LinkedHashSet<String> out = new java.util.LinkedHashSet<>();
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("\"(sip:[^\"]+)\"", java.util.regex.Pattern.CASE_INSENSITIVE)
+                .matcher(ifcJson);
+        while (m.find()) {
+            out.add(m.group(1));
+        }
+        return List.copyOf(out);
+    }
+
+    private static String xmlEscape(String s) {
+        if (s == null) {
+            return "";
+        }
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                .replace("\"", "&quot;").replace("'", "&apos;");
     }
 
     /** LIR → LIA. Returns the located S-CSCF for an IMPU. */
@@ -290,8 +439,7 @@ public final class CxService {
         LinkedHashMap<Integer, String> avps = new LinkedHashMap<>();
         put(avps, CxAvp.USER_NAME, impi);
         put(avps, CxAvp.PUBLIC_IDENTITY, impu);
-        avps.put(CxAvp.DEREGISTRATION_REASON, Integer.toString(deregistrationReason));
-        return CxResult.ok(avps);
+        return CxResult.ok(avps, List.of(deregistrationReason(deregistrationReason)));
     }
 
     /** RTA (Registration-Termination-Answer) ack. */
@@ -322,64 +470,95 @@ public final class CxService {
     /** Registration-Termination-Request to the bound S-CSCF of the subscriber. */
     public SendDiameterRequest rtrRequest(String impi, String impu, int deregReason) {
         SubscriberRecord rec = resolve(impi, impu);
-        Map<Integer, String> avps = new LinkedHashMap<>();
-        put(avps, CxAvp.USER_NAME, impi);
+        requireDestination(rec, "RTR");
+        List<DiameterAvp> wire = requestHead(impi);
         if (impu != null && !impu.isBlank()) {
-            avps.put(CxAvp.PUBLIC_IDENTITY, impu);
+            wire.add(DiameterAvp.utf8(CxAvp.PUBLIC_IDENTITY, DiameterAvp.VENDOR_3GPP, impu, true));
         }
-        avps.put(CxAvp.DEREGISTRATION_REASON, Integer.toString(deregReason));
+        wire.add(deregistrationReason(deregReason));
         return new SendDiameterRequest(sessionId(), CxAvp.APPLICATION_ID, CxAvp.RTR,
-                scscfHost(rec), cxRealm, avps);
+                scscfHost(rec), scscfRealm(rec), Map.of(), wire);
+    }
+
+    /** TS 29.229 §6.3.16 lines 1666-1677: Deregistration-Reason is Grouped, not flat scalars. */
+    private static DiameterAvp deregistrationReason(int code) {
+        if (code < 0 || code > 3) {
+            throw new IllegalArgumentException("unsupported Cx Reason-Code " + code);
+        }
+        return DiameterAvp.grouped3gpp(CxAvp.DEREGISTRATION_REASON, List.of(
+                DiameterAvp.enum32(CxAvp.REASON_CODE, DiameterAvp.VENDOR_3GPP, code, true)));
+    }
+
+    /** What RTR and PPR (TS 29.229 §6.1.9, §6.1.11) have in common after Session-Id, Origin and Destination. */
+    private static List<DiameterAvp> requestHead(String impi) {
+        List<DiameterAvp> wire = new ArrayList<>();
+        wire.add(VENDOR_SPECIFIC_APPLICATION_ID);
+        wire.add(DiameterAvp.enum32(CxAvp.AUTH_SESSION_STATE, 0L, 1L, true));
+        wire.add(DiameterAvp.utf8(CxAvp.USER_NAME, 0L, impi == null ? "" : impi, true));
+        return wire;
     }
 
     public void pushRtr(String impi, String impu, int deregReason) {
-        // Build the request first — it must target the S-CSCF still bound to the IMPU —
-        // then flip the IMPU to NOT_REGISTERED and clear the stored server.
+        DiameterSenderPort p = requireSender("RTR");
+        // Build and send before clearing the binding; a missing route or RA send failure
+        // must not silently erase the only S-CSCF destination (TS 29.228 §6.1.3.1 lines 1707-1728).
         SendDiameterRequest request = rtrRequest(impi, impu, deregReason);
+        p.send(request);
         SubscriberRecord rec = resolve(impi, impu);
         if (rec != null) {
             deregister(rec);
-        }
-        DiameterSenderPort p = sender;
-        if (p != null) {
-            p.send(request);
         }
     }
 
     /** Push-Profile-Request to the bound S-CSCF, carrying the new User-Data (iFC). */
     public SendDiameterRequest pprRequest(String impi, String impu, String userData) {
         SubscriberRecord rec = resolve(impi, impu);
-        Map<Integer, String> avps = new LinkedHashMap<>();
-        put(avps, CxAvp.USER_NAME, impi);
-        put(avps, CxAvp.USER_DATA, userData);
-        String publicIdentity = (impu != null && !impu.isBlank())
-                ? impu : (rec != null && rec.impi() != null ? rec.impi() : impi);
-        List<DiameterAvp> structured = List.of(
-                DiameterAvp.utf8(CxAvp.PUBLIC_IDENTITY, DiameterAvp.VENDOR_3GPP,
-                        publicIdentity, true),
-                DiameterAvp.utf8(CxAvp.USER_DATA, DiameterAvp.VENDOR_3GPP,
-                        userData == null ? "" : userData, true));
+        requireDestination(rec, "PPR");
+        if (userData == null || userData.isBlank()) {
+            throw new IllegalArgumentException("PPR User-Data is required for a profile update");
+        }
+        List<DiameterAvp> wire = requestHead(impi); // no Public-Identity in a PPR
+        wire.add(DiameterAvp.octets(CxAvp.USER_DATA, DiameterAvp.VENDOR_3GPP,
+                userData.getBytes(java.nio.charset.StandardCharsets.UTF_8), true));
         return new SendDiameterRequest(sessionId(), CxAvp.APPLICATION_ID, CxAvp.PPR,
-                scscfHost(rec), cxRealm, avps, structured);
+                scscfHost(rec), scscfRealm(rec), Map.of(), wire);
     }
 
     public void pushPpr(String impi, String impu, String userData) {
-        DiameterSenderPort p = sender;
-        if (p != null) {
-            p.send(pprRequest(impi, impu, userData));
+        requireSender("PPR").send(pprRequest(impi, impu, userData));
+    }
+
+    /**
+     * Destination-Host of RTR/PPR: the Origin-Host the S-CSCF used on its Cx dialogue
+     * (TS 29.228 §8.1.1 lines 3086-3097; RFC 6733 §6.1.3). Server-Name is a SIP URI, not
+     * a substitute for the stored Diameter client address.
+     */
+    private static String scscfHost(SubscriberRecord rec) {
+        if (rec == null) {
+            return null;
+        }
+        return rec.scscfOriginHost();
+    }
+
+    /** Destination-Realm of RTR/PPR is the stored Origin-Realm (RFC 6733 §6.1.3). */
+    private static String scscfRealm(SubscriberRecord rec) {
+        return rec == null ? null : rec.scscfOriginRealm();
+    }
+
+    private static void requireDestination(SubscriberRecord rec, String command) {
+        String host = scscfHost(rec);
+        String realm = scscfRealm(rec);
+        if (host == null || host.isBlank() || realm == null || realm.isBlank()) {
+            throw new IllegalStateException(command + " cannot be emitted without the stored Cx Origin-Host/Realm");
         }
     }
 
-    /** S-CSCF host (server-name minus any {@code sip:} prefix), or the realm default. */
-    private static String scscfHost(SubscriberRecord rec) {
-        if (rec == null || rec.imsScscfUri() == null || rec.imsScscfUri().isBlank()) {
-            return null;
+    private DiameterSenderPort requireSender(String command) {
+        DiameterSenderPort p = sender;
+        if (p == null) {
+            throw new IllegalStateException(command + " cannot be emitted before diameter-ra is bound");
         }
-        String uri = rec.imsScscfUri().trim();
-        if (uri.startsWith("sip:")) {
-            uri = uri.substring("sip:".length());
-        }
-        return uri;
+        return p;
     }
 
     private static String sessionId() {
@@ -437,14 +616,19 @@ public final class CxService {
 
         /**
          * The answer as it goes on the wire (TS 29.229): 3GPP outcomes — UAA registration
-         * states, LIA UNREGISTERED_SERVICE, Cx errors 5001/5002/4181 — as Experimental-Result
+         * states, LIA UNREGISTERED_SERVICE, Cx errors 5001/5002 — as Experimental-Result
          * (Vendor-Id 10415) with no Result-Code; base outcomes as Result-Code. The payload
          * leaves as typed AVPs only: the flat map is the in-process contract, and putting it
          * on the wire sent every value (Result-Code included) as an untyped UTF-8 AVP.
          */
         public com.microjainslee.ra.diameter.command.SendDiameterAnswer toAnswer(
                 String sessionId, int commandCode, long hopByHop, long endToEnd) {
-            List<DiameterAvp> wire = new ArrayList<>(structuredAvps);
+            List<DiameterAvp> wire = new ArrayList<>();
+            wire.add(VENDOR_SPECIFIC_APPLICATION_ID); // mandatory in every Cx answer (TS 29.229 §6.1)
+            if (structuredAvps.stream().noneMatch(a -> a.code() == CxAvp.AUTH_SESSION_STATE)) {
+                wire.add(DiameterAvp.enum32(CxAvp.AUTH_SESSION_STATE, 0L, 1L, true));
+            }
+            wire.addAll(structuredAvps);
             java.util.Set<Integer> present = new java.util.HashSet<>();
             for (DiameterAvp a : structuredAvps) {
                 present.add(a.code());
@@ -453,11 +637,9 @@ public final class CxService {
             if (userName != null && !present.contains(CxAvp.USER_NAME)) {
                 wire.add(DiameterAvp.utf8(CxAvp.USER_NAME, userName));
             }
-            for (int code : new int[] {CxAvp.PUBLIC_IDENTITY, CxAvp.SERVER_NAME}) {
-                String v = avps.get(code);
-                if (v != null && !present.contains(code)) {
-                    wire.add(DiameterAvp.utf8(code, CxAvp.VENDOR_ID_3GPP, v, true));
-                }
+            String serverName = avps.get(CxAvp.SERVER_NAME);
+            if (serverName != null && !present.contains(CxAvp.SERVER_NAME)) {
+                wire.add(DiameterAvp.utf8(CxAvp.SERVER_NAME, CxAvp.VENDOR_ID_3GPP, serverName, true));
             }
             String userData = avps.get(CxAvp.USER_DATA);
             if (userData != null && !present.contains(CxAvp.USER_DATA)) {
@@ -477,14 +659,25 @@ public final class CxService {
 
         /** Outcomes TS 29.229 reports as Experimental-Result for this command. */
         static boolean experimental(int commandCode, long resultCode) {
-            if (resultCode == CxAvp.ERROR_USER_UNKNOWN || resultCode == CxAvp.ERROR_IDENTITIES_DONT_MATCH
-                    || resultCode == CxAvp.AUTHENTICATION_DATA_UNAVAILABLE) {
+            if (resultCode == CxAvp.ERROR_USER_UNKNOWN || resultCode == CxAvp.ERROR_IDENTITIES_DONT_MATCH) {
                 return true;
             }
-            if (commandCode == 300) { // UAA: FIRST / SUBSEQUENT_REGISTRATION, UNREGISTERED_SERVICE
+            if (commandCode == 300) { // UAA: FIRST / SUBSEQUENT_REGISTRATION / UNREGISTERED_SERVICE
                 return resultCode >= CxAvp.FIRST_REGISTRATION && resultCode <= CxAvp.UNREGISTERED_SERVICE;
             }
-            return commandCode == 302 && resultCode == CxAvp.UNREGISTERED_SERVICE;
+            if (commandCode == 301 && resultCode == 2004L) {
+                // TS 29.228 §6.1.2.1 lines 1581-1582: SAR can return SUCCESS_SERVER_NAME_NOT_STORED.
+                return true;
+            }
+            if (commandCode == 302 && resultCode == CxAvp.UNREGISTERED_SERVICE) {
+                return true;
+            }
+            // Cx-assigned permanent errors (TS 29.229 §6.2.2): 5001-5009,5011-5012 are defined
+            // there and §6.2 requires Experimental-Result (Result-Code absent). 5010 is Void in
+            // §6.2.2.10 and RFC 6733 §7.1 assigns it to DIAMETER_NO_COMMON_APPLICATION (base).
+            // 5012 is Cx-scoped here (command 300-305) to avoid changing S6a base-code behavior.
+            return resultCode >= 5001L && resultCode <= 5009L || resultCode == 5011L
+                    || (commandCode >= 300 && commandCode <= 305 && resultCode == 5012L);
         }
     }
 
@@ -511,6 +704,237 @@ public final class CxService {
         return null;
     }
 
+    /** One subscriber with the outcome of the TS 29.228 identity checks ({@code error} 0 = associated). */
+    private record Resolved(SubscriberRecord record, long error) {}
+
+    /**
+     * TS 29.228 §6.3.1 steps 1-3 (also §6.1.1.1 steps 1-3 for UAR and §6.1.2.1 steps 1-2 for SAR):
+     * both identities must exist in the HSS, the Public Identity must be a distinct one, and the
+     * two must be associated. Never "resolve by IMPI or IMPU, first hit wins": an unknown private
+     * identity with a known public one is DIAMETER_ERROR_USER_UNKNOWN, and a private identity of
+     * one subscription with the public identity of another is DIAMETER_ERROR_IDENTITIES_DONT_MATCH.
+     *
+     * <p>A request without Public-Identity keeps the historical private-only lookup (the SBB
+     * passes what the peer sent; missing mandatory AVPs are a separate protocol check).</p>
+     */
+    private Resolved resolveForCx(String impi, String impu) {
+        SubscriberRecord byImpi = impi == null || impi.isBlank()
+                ? null : repo.findByImpi(impi).orElse(null);
+        if (impu == null || impu.isBlank()) {
+            return byImpi == null ? new Resolved(null, CxAvp.ERROR_USER_UNKNOWN) : new Resolved(byImpi, 0);
+        }
+        SubscriberRecord byImpu = repo.findByImpu(impu).orElse(null);
+        if (byImpi == null || byImpu == null) {
+            return new Resolved(null, CxAvp.ERROR_USER_UNKNOWN);
+        }
+        // §6.3.1 step 2 / §6.1.1.1 step 2 / §6.1.2.1 step 4: the received Public User Identity
+        // must be a distinct Public User Identity of the subscription, not an alias of the
+        // query (an IMPI, IMSI or MSISDN that findByImpu may also match). A subscription with
+        // no stored IMPU list keeps the legacy single-identity model.
+        if (!byImpu.impus().isEmpty() && !isStoredPublicIdentity(byImpu, impu)) {
+            return new Resolved(null, CxAvp.ERROR_USER_UNKNOWN);
+        }
+        if (!byImpi.imsi().digits().equals(byImpu.imsi().digits())) {
+            return new Resolved(null, CxAvp.ERROR_IDENTITIES_DONT_MATCH);
+        }
+        if (!associated(byImpi, impu)) {
+            return new Resolved(null, CxAvp.ERROR_IDENTITIES_DONT_MATCH);
+        }
+        return new Resolved(byImpi, 0);
+    }
+
+    /** True when {@code impu} is one of the stored Public User Identities (the implicit set). */
+    static boolean isStoredPublicIdentity(SubscriberRecord rec, String impu) {
+        String target = normalizeIdentity(impu);
+        if (target == null) {
+            return false;
+        }
+        for (String v : rec.impus()) {
+            if (target.equals(normalizeIdentity(v))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * True when {@code impu} belongs to the IMS subscription of {@code rec}: it is one of the
+     * stored Public User Identities (implicit registration set, TS 29.228 §6.5) or is derived
+     * from the subscription's own private identity / IMSI / MSISDN.
+     */
+    static boolean associated(SubscriberRecord rec, String impu) {
+        String target = normalizeIdentity(impu);
+        if (target == null) {
+            return true;
+        }
+        for (String v : rec.impus()) {
+            if (target.equals(normalizeIdentity(v))) {
+                return true;
+            }
+        }
+        if (target.equals(normalizeIdentity(rec.impi()))) {
+            return true;
+        }
+        String user = userPart(target);
+        return user.equals(rec.imsi().digits())
+                || (rec.profile().msisdn() != null && user.equals(rec.profile().msisdn().trim()));
+    }
+
+    // ------------------------------------------------------------ TS 33.102 §6.3.5 resync rule
+
+    /**
+     * Δ of TS 33.102 Annex C.2.1 (protection against wrap-around): the USIM accepts a received
+     * SEQ only when {@code SEQ - SEQ_MS <= Δ}. The profile values of Annex C.3 all choose
+     * {@code Δ = 2^28}.
+     */
+    static final long DELTA = 1L << 28;
+
+    /**
+     * TS 33.102 §6.3.5 step 1: SQN_MS from Conc(SQN_MS) = AUTS[0..5] XOR f5*(RAND). This is the
+     * concealed value only; MAC-S is verified later (step 4) and only when step 2 asks for it.
+     */
+    public static long concealedSqnMs(byte[] ki, byte[] opc, byte[] rand, byte[] auts) {
+        if (auts == null || auts.length != 14 || rand == null || rand.length != 16) {
+            throw new IllegalArgumentException("AUTS must be 14 octets over a 16-octet RAND");
+        }
+        Milenage.Result f5 = Milenage.compute(ki, opc, rand, new byte[6], new byte[] {0x00, 0x00});
+        return Bytes.bytesToSqn(Bytes.xor(Bytes.copy(auts, 0, 6), f5.aks()));
+    }
+
+    /**
+     * TS 33.102 §6.3.5 step 2 with the USIM rules of Annex C.2: would the USIM accept {@code sqn}
+     * (the next SQN_HE) given that its highest accepted sequence number is {@code sqnMs}?
+     * Annex C.2.2 (a) requires {@code SEQ > SEQ_MS(i)} and Annex C.2.1 requires
+     * {@code SEQ - SEQ_MS <= Δ}; the per-IND array entry is unknown to the HE, so the highest
+     * accepted value is used as the bound.
+     */
+    static boolean usimWouldAccept(long sqn, long sqnMs) {
+        long seq = Sqn.seq(sqn);
+        long seqMs = Sqn.seq(sqnMs);
+        return seq > seqMs && seq - seqMs <= DELTA;
+    }
+
+    /**
+     * S-CSCF name equality: TS 29.228 §1 (line "When a procedure is required to determine whether
+     * two S-CSCF names are equal") says the SIP URI comparison rules of RFC 3261 §19.1.4 apply.
+     * This compares scheme and host case-insensitively, userinfo case-sensitively, a missing port
+     * as the scheme default, and parameters name-by-name (transport case-insensitively).
+     */
+    public static boolean sameScscfName(String a, String b) {
+        SipUri x = SipUri.parse(a);
+        SipUri y = SipUri.parse(b);
+        if (x == null || y == null) {
+            return x == null && y == null;
+        }
+        return x.equals(y);
+    }
+
+    private static String normalizeIdentity(String v) {
+        if (v == null) {
+            return null;
+        }
+        String s = v.trim();
+        if (s.isEmpty()) {
+            return null;
+        }
+        if (s.regionMatches(true, 0, "sip:", 0, 4) || s.regionMatches(true, 0, "sips:", 0, 5)) {
+            s = s.substring(s.indexOf(':') + 1);
+        }
+        return s.toLowerCase(java.util.Locale.ROOT);
+    }
+
+    private static String userPart(String normalized) {
+        if (normalized == null) {
+            return "";
+        }
+        int at = normalized.indexOf('@');
+        return at > 0 ? normalized.substring(0, at) : normalized;
+    }
+
+    /**
+     * SIP/SIPS URI of RFC 3261 §19.1.4, enough for S-CSCF name comparison: scheme and host
+     * case-insensitive, userinfo case-sensitive, a missing port equal to the scheme default
+     * (5060/5061), parameters compared as a set. Header fields after {@code ?} are not part of
+     * an S-CSCF name and are ignored.
+     */
+    private record SipUri(String scheme, String user, String host, int port, Map<String, String> params) {
+
+        static SipUri parse(String raw) {
+            if (raw == null) {
+                return null;
+            }
+            String s = raw.trim();
+            int colon = s.indexOf(':');
+            if (colon <= 0) {
+                return null;
+            }
+            String scheme = s.substring(0, colon).toLowerCase(java.util.Locale.ROOT);
+            if (!scheme.equals("sip") && !scheme.equals("sips")) {
+                return null;
+            }
+            String rest = s.substring(colon + 1);
+            int question = rest.indexOf('?');
+            if (question >= 0) {
+                rest = rest.substring(0, question);
+            }
+            String[] parts = rest.split(";", -1);
+            Map<String, String> params = new java.util.LinkedHashMap<>();
+            for (int i = 1; i < parts.length; i++) {
+                if (parts[i].isEmpty()) {
+                    continue;
+                }
+                int eq = parts[i].indexOf('=');
+                String name = (eq < 0 ? parts[i] : parts[i].substring(0, eq))
+                        .toLowerCase(java.util.Locale.ROOT);
+                String value = eq < 0 ? "" : parts[i].substring(eq + 1);
+                if (name.equals("transport")) {
+                    value = value.toLowerCase(java.util.Locale.ROOT);
+                }
+                params.put(name, value);
+            }
+            String authority = parts[0];
+            String user = null;
+            int at = authority.lastIndexOf('@');
+            if (at >= 0) {
+                user = authority.substring(0, at);
+                authority = authority.substring(at + 1);
+            }
+            String host;
+            int port = -1;
+            if (authority.startsWith("[")) {
+                int end = authority.indexOf(']');
+                if (end < 0) {
+                    return null;
+                }
+                host = authority.substring(0, end + 1);
+                if (end + 1 < authority.length() && authority.charAt(end + 1) == ':') {
+                    port = port(authority.substring(end + 2));
+                }
+            } else {
+                int c = authority.indexOf(':');
+                host = c < 0 ? authority : authority.substring(0, c);
+                if (c >= 0) {
+                    port = port(authority.substring(c + 1));
+                }
+            }
+            if (host.isEmpty()) {
+                return null;
+            }
+            if (port < 0) {
+                port = scheme.equals("sips") ? 5061 : 5060;
+            }
+            return new SipUri(scheme, user, host.toLowerCase(java.util.Locale.ROOT), port, params);
+        }
+
+        private static int port(String raw) {
+            try {
+                return Integer.parseInt(raw.trim());
+            } catch (NumberFormatException e) {
+                return -1;
+            }
+        }
+    }
+
     private static String username(String impi, SubscriberRecord rec) {
         if (impi != null && !impi.isBlank()) {
             return impi;
@@ -523,7 +947,8 @@ public final class CxService {
                 || assignmentType == CxAvp.SAT_USER_DEREGISTRATION
                 || assignmentType == CxAvp.SAT_ADMINISTRATIVE_DEREGISTRATION
                 || assignmentType == CxAvp.SAT_AUTHENTICATION_FAILURE
-                || assignmentType == CxAvp.SAT_AUTHENTICATION_TIMEOUT;
+                || assignmentType == CxAvp.SAT_AUTHENTICATION_TIMEOUT
+                || assignmentType == 11; // DEREGISTRATION_TOO_MUCH_DATA, TS 29.229 §6.3.15
     }
 
     private static boolean storesServerNameWhileUnregistered(int assignmentType) {
@@ -576,11 +1001,14 @@ public final class CxService {
         // SAT_NO_ASSIGNMENT (and unknown values): no state change.
     }
 
-    /** Deregistration (SAR dereg types and RTR) → NOT_REGISTERED, stored S-CSCF cleared. */
+    /** Deregistration (SAR dereg types and RTR) → NOT_REGISTERED, stored S-CSCF and route cleared. */
     private void deregister(SubscriberRecord rec) {
         repo.setImsScscf(rec.imsi(), null);
+        repo.setScscfRoute(rec.imsi(), new HssRepository.ScscfRoute(null, null, null));
         repo.setImpuRegState(rec.imsi(), STATE_NOT_REGISTERED, null);
         rec.setImsScscfUri(null);
+        rec.setScscfOriginHost(null);
+        rec.setScscfOriginRealm(null);
         rec.setImpuRegState(STATE_NOT_REGISTERED);
         rec.setScscfUri(null);
     }

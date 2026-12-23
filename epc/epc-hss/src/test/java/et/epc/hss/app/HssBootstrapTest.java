@@ -43,7 +43,7 @@ class HssBootstrapTest {
         PGSimpleDataSource ds = new PGSimpleDataSource();
         ds.setUrl("jdbc:postgresql://postgres-epc:5432/epc");
 
-        HssBootstrap.Services svc = HssBootstrap.durable(homePlmn, ds, HssBootstrap.DEFAULT_KEK_HEX);
+        HssBootstrap.Services svc = HssBootstrap.durable(homePlmn, ds, "112233445566778899aabbccddeeff00");
 
         assertTrue(svc.durable());
         assertEquals("postgres", svc.mode());

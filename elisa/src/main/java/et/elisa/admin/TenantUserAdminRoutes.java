@@ -11,8 +11,6 @@ import jakarta.ws.rs.core.Response;
 import java.net.URI;
 import java.time.Instant;
 import java.util.List;
-import java.util.Map;
-import java.util.stream.Collectors;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 @Path("/admin")
@@ -41,10 +39,13 @@ public class TenantUserAdminRoutes {
                                @FormParam("trunkConfig") String trunkConfig,
                                @HeaderParam("Cookie") String cookie,
                                @HeaderParam("X-SF-Admin-Key") String key,
-                               @QueryParam("key") String keyQ) {
-        PortalAuthService.Session session = requireOperator(cookie, key, keyQ);
+                               @QueryParam("key") String keyQ,
+                               @FormParam("csrf") String csrf,
+                               @HeaderParam("X-SF-CSRF") String csrfHeader) {
+        AdminAccess.Principal p = requireOperator(cookie, key, keyQ);
+        AdminAccess.requireCsrf(p, csrf, csrfHeader);
         try {
-            SfTenant t = tenants.upsert(session, tenantId, name, kind, sourceAddrAlias, httpApiKey,
+            SfTenant t = tenants.upsert(p.session(), tenantId, name, kind, sourceAddrAlias, httpApiKey,
                     enabled == null || "true".equalsIgnoreCase(enabled) || "on".equalsIgnoreCase(enabled),
                     trunkTransport, trunkConfig);
             return Response.seeOther(URI.create("/admin/tenants?created=" + t.id)).build();
@@ -59,11 +60,11 @@ public class TenantUserAdminRoutes {
     public String tenantRows(@HeaderParam("Cookie") String cookie,
                              @HeaderParam("X-SF-Admin-Key") String key,
                              @QueryParam("key") String keyQ) {
-        PortalAuthService.Session session = resolve(cookie, key, keyQ);
-        if (session == null || !PortalAuthService.mayOperate(session, apiKeyOk(key, keyQ))) {
-            return "<p class=\"hint\">forbidden</p>";
+        AdminAccess.Principal p = AdminAccess.resolve(auth, apiKey, cookie, key, keyQ);
+        if (!PortalAuthService.mayOperate(p.session(), p.apiKey())) {
+            throw AdminAccess.forbidden("operator access required");
         }
-        List<SfTenant> list = tenants.listFor(session);
+        List<SfTenant> list = tenants.listFor(p.session());
         if (list.isEmpty()) {
             return "<p class=\"hint\">No tenants yet — create one above.</p>";
         }
@@ -95,15 +96,14 @@ public class TenantUserAdminRoutes {
                                @FormParam("displayName") String displayName,
                                @HeaderParam("Cookie") String cookie,
                                @HeaderParam("X-SF-Admin-Key") String key,
-                               @QueryParam("key") String keyQ) {
-        PortalAuthService.Session session = resolve(cookie, key, keyQ);
-        boolean keyOk = apiKeyOk(key, keyQ);
-        if (session == null || !session.isAdmin()) {
-            if (!keyOk) {
-                return Response.status(403).build();
-            }
-            session = new PortalAuthService.Session("", "api-key", PortalAuthService.ROLE_ADMIN, null, Instant.now());
-        }
+                               @QueryParam("key") String keyQ,
+                               @FormParam("csrf") String csrf,
+                               @HeaderParam("X-SF-CSRF") String csrfHeader) {
+        AdminAccess.Principal p = AdminAccess.resolve(auth, apiKey, cookie, key, keyQ);
+        AdminAccess.requireAdmin(p);
+        AdminAccess.requireCsrf(p, csrf, csrfHeader);
+        PortalAuthService.Session session = p.session() != null ? p.session()
+                : new PortalAuthService.Session("", "api-key", PortalAuthService.ROLE_ADMIN, null, Instant.now(), false);
         try {
             SfPortalUser u = portalUsers.create(session, username, password, role, tenantId, displayName);
             return Response.seeOther(URI.create("/admin/users?created=" + u.username)).build();
@@ -118,10 +118,7 @@ public class TenantUserAdminRoutes {
     public String userRows(@HeaderParam("Cookie") String cookie,
                            @HeaderParam("X-SF-Admin-Key") String key,
                            @QueryParam("key") String keyQ) {
-        PortalAuthService.Session session = resolve(cookie, key, keyQ);
-        if ((session == null || !session.isAdmin()) && !apiKeyOk(key, keyQ)) {
-            return "<p class=\"hint\">ADMIN only</p>";
-        }
+        AdminAccess.requireAdmin(AdminAccess.resolve(auth, apiKey, cookie, key, keyQ));
         List<SfPortalUser> list = portalUsers.listAll();
         if (list.isEmpty()) {
             return "<p class=\"hint\">No portal users</p>";
@@ -138,23 +135,8 @@ public class TenantUserAdminRoutes {
                 + "</tr></thead><tbody>" + body + "</tbody></table>";
     }
 
-    private PortalAuthService.Session requireOperator(String cookie, String key, String keyQ) {
-        PortalAuthService.Session session = resolve(cookie, key, keyQ);
-        if (session != null && PortalAuthService.mayOperate(session, false)) {
-            return session;
-        }
-        if (apiKeyOk(key, keyQ)) {
-            return new PortalAuthService.Session("", "api-key", PortalAuthService.ROLE_ADMIN, null, Instant.now());
-        }
-        throw new WebApplicationException(Response.Status.FORBIDDEN);
-    }
-
-    private PortalAuthService.Session resolve(String cookie, String key, String keyQ) {
-        return auth.resolve(cookie).orElse(null);
-    }
-
-    private boolean apiKeyOk(String key, String keyQ) {
-        return apiKey != null && (apiKey.equals(key) || apiKey.equals(keyQ));
+    private AdminAccess.Principal requireOperator(String cookie, String key, String keyQ) {
+        return AdminAccess.requireOperator(AdminAccess.resolve(auth, apiKey, cookie, key, keyQ));
     }
 
     private static String esc(String s) {

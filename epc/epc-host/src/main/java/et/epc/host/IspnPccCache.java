@@ -11,6 +11,10 @@ import org.infinispan.Cache;
  * {@link PccCache} backed by the shared Infinispan {@code epc-pcc} cache.
  * Read-through from the durable {@link PolicyRepository} on a miss; decisions
  * are non-secret only (no Ki/OPc or subscription secrets ever enter this cache).
+ *
+ * <p>The key is the (IMSI, APN) policy input, not a PDN connection: two
+ * connections to the same APN share these rules, while their Gx IP-CAN
+ * sessions are distinct (one per PDN connection, TS 29.212 §4.5.1).
  */
 public final class IspnPccCache implements PccCache {
 

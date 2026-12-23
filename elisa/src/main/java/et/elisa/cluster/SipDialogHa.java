@@ -111,7 +111,8 @@ public record SipDialogHa(
                 remoteContactUri,
                 method != null ? method : "INVITE",
                 farFromUri,
-                farFromTag);
+                farFromTag,
+                null); // nearLocalTag: SipDialogHa does not track it yet (w33 ra-sip-servlet API)
     }
 
     private record HostPort(String host, int port) {

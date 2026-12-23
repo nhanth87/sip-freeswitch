@@ -31,12 +31,12 @@ Ship unit: **`dist/elisa/`** only (`./tools/package-dist.sh` → `run.sh`). JDK 
 
 | Knob | Prod |
 |------|------|
-| `sf.admin.dev-login` | **false** (`SF_ADMIN_DEV_LOGIN=false`) |
+| `sf.admin.dev-login` | retired (W15) — no `admin/admin`; the bootstrap ADMIN comes from `SF_ADMIN_BOOTSTRAP_PASSWORD` and must change it at first login |
 | `SF_ADMIN_API_KEY` | required (no lab default in prod profile) |
 | `SF_ADMIN_SESSION_HMAC_SECRET` | required ≠ `change-me-sf` |
 | `SF_ADMIN_BOOTSTRAP_PASSWORD` | required ≠ `admin` |
 
-Refusing bootstrap `admin`/`admin` when `dev-login=false` + default password. Template: [`deploy/elisa/roles/prod.env`](../../deploy/elisa/roles/prod.env).
+The node refuses a missing or known-public admin key / HMAC secret / bootstrap password. Template: [`deploy/elisa/roles/prod.env`](../../deploy/elisa/roles/prod.env).
 
 ---
 

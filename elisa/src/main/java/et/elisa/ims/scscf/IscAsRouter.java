@@ -81,6 +81,23 @@ public class IscAsRouter {
     }
 
     /**
+     * Terminating iFC chain (TS 24.229 §5.4.3.3 step 2): only the explicitly configured ASes of
+     * {@code ifcJson}. Blank or {@code {"skip":true}} yields none — unlike {@link #asChain}
+     * there is no "lab default invoke" fallback, so a subscriber without a terminating iFC is
+     * not sent through the default AS on the terminating leg.
+     */
+    public List<String> explicitAsChain(String ifcJson) {
+        if (ifcJson == null || ifcJson.isBlank()) {
+            return List.of();
+        }
+        String lower = ifcJson.toLowerCase(Locale.ROOT);
+        if (lower.contains("\"skip\"") && lower.contains("true")) {
+            return List.of();
+        }
+        return parseAsChain(ifcJson);
+    }
+
+    /**
      * Whether to ISC toward AS/MRF. When {@code sf.ims.feature.mmtel=false}, never force AS
      * (route Request-URI). When on: blank iFC = lab default invoke; else token match.
      */

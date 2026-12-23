@@ -41,15 +41,46 @@ public class SipIngressAclService {
 
     private final CopyOnWriteArrayList<Rule> rules = new CopyOnWriteArrayList<>();
 
+    /** S12: the snapshot is refreshed on a TTL, like the other 2 s hot caches. */
+    @ConfigProperty(name = "sf.sip.acl.reload-seconds", defaultValue = "2")
+    long reloadSeconds = 2;
+
+    private volatile long loadedAtMillis;
+    private volatile boolean loadedOnce;
+
     @PostConstruct
     void init() {
         reload();
     }
 
+    /**
+     * Reload only when the snapshot is older than the TTL. The scheduler calls this on
+     * a worker thread, so a node that did not receive the admin POST still enforces a
+     * new deny rule within a few seconds.
+     *
+     * @return true when a reload was performed
+     */
+    @Transactional
+    public boolean reloadIfStale(long nowMillis) {
+        long ttl = Math.max(1, reloadSeconds) * 1000L;
+        if (loadedOnce && !isStale(loadedAtMillis, nowMillis, ttl)) {
+            return false;
+        }
+        reload();
+        loadedAtMillis = nowMillis;
+        loadedOnce = true;
+        return true;
+    }
+
+    /** Pure TTL decision ({@code now} may be any monotonic-ish millisecond clock). */
+    static boolean isStale(long loadedAtMillis, long nowMillis, long ttlMillis) {
+        return loadedAtMillis <= 0 || nowMillis - loadedAtMillis >= ttlMillis;
+    }
+
     /** Reload allow/deny rules from Postgres into the hot-path snapshot. */
     @Transactional
     public void reload() {
-        List<SfAclEntry> rows = SfAclEntry.list("listName = ?1 and enabled = true", LIST_SIP_INGRESS);
+        List<SfAclEntry> rows = loadRows();
         List<Rule> next = new ArrayList<>(rows.size());
         for (SfAclEntry row : rows) {
             try {
@@ -60,8 +91,15 @@ public class SipIngressAclService {
         }
         rules.clear();
         rules.addAll(next);
+        loadedAtMillis = System.currentTimeMillis();
+        loadedOnce = true;
         LOG.info("[sip-acl] reloaded rules={} enabled={} default={}",
                 rules.size(), enabled, defaultAction);
+    }
+
+    /** Rule source; unit tests override it instead of opening a database. */
+    List<SfAclEntry> loadRows() {
+        return SfAclEntry.list("listName = ?1 and enabled = true", LIST_SIP_INGRESS);
     }
 
     public boolean isEnabled() {

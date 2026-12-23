@@ -39,7 +39,8 @@ class HlrSbbTest {
                 Bytes.parseHex("cd63cb71954a9f4e48a5994e37a02baf"), Bytes.parseHex("8000"));
         repo.save(new SubscriberRecord(new SubscriberProfile(IMSI, "1234567890", true, new PlmnId("001", "01"),
                 List.of(ApnConfig.internet()), "internet", QosProfile.pilotDefault(), 0), 0));
-        HlrSbb sbb = new HlrSbb(new HlrAuthService(repo, secrets));
+        HlrSbb sbb = new HlrSbb(new HlrAuthService(repo, secrets),
+                new et.epc.hss.HlrLocationService(repo, repo, ""));
         Field f = HlrSbb.class.getDeclaredField("ss7Ra");
         f.setAccessible(true);
         f.set(sbb, (RaCommandPort) sent::add);

@@ -1,14 +1,12 @@
 package et.elisa.fsxml;
 
 import et.elisa.ims.hss.HssLiteService;
-import et.elisa.persist.SfDialplanRule;
 import et.elisa.persist.SfExtension;
 import et.elisa.profile.ElisaProfileService;
 import et.elisa.profile.ImsSubscriberProfile;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.*;
 import jakarta.ws.rs.core.MediaType;
-import java.util.List;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 /** FreeSWITCH mod_xml_curl — IMS-first directory (P1), extension fallback. */
@@ -103,10 +101,17 @@ public class FsXmlCurlResource {
         return sb.toString();
     }
 
-    /** FS fetches the dialplan once per call; rules change on admin edits only. */
+    /** FS fetches the dialplan once per call; the park extension changes on config edit only. */
     private static final long DIALPLAN_TTL_NANOS = 2_000_000_000L;
     private record DialplanSnapshot(String xml, long expiresAtNanos) {}
     private static volatile DialplanSnapshot dialplanCache;
+
+    /**
+     * A parked channel the core never controls is hung up after this. FreeSWITCH does
+     * nothing on its own: the S-CSCF decides over ESL ({@code FsCallControl}).
+     */
+    @ConfigProperty(name = "sf.fs.park-timeout-seconds", defaultValue = "10")
+    long parkTimeoutSeconds = 10L;
 
     private String cachedDialplanXml() {
         DialplanSnapshot snap = dialplanCache;
@@ -119,52 +124,31 @@ public class FsXmlCurlResource {
         return xml;
     }
 
-    private static String dialplanXml() {
-        List<SfDialplanRule> rules = SfDialplanRule.listAll();
-        if (rules.isEmpty()) {
-            // Lab MRF: ISC AS sip:1000@freeswitch answers and plays tone so RTP
-            // actually traverses FreeSWITCH (park keeps the channel but sends no audio).
-            return """
-                    <?xml version="1.0" encoding="UTF-8"?>
-                    <document type="freeswitch/xml">
-                      <section name="dialplan">
-                        <context name="public">
-                          <extension name="elisa-mrf-1000">
-                            <condition field="destination_number" expression="^1000$">
-                              <action application="set" data="absolute_codec_string=OPUS,G722,PCMA,PCMU"/>
-                              <action application="set" data="bypass_media=false"/>
-                              <action application="answer"/>
-                              <action application="playback" data="tone_stream://%(1000,0,350,440);loops=-1"/>
-                            </condition>
-                          </extension>
-                        </context>
-                      </section>
-                    </document>
-                    """;
-        }
-        StringBuilder exts = new StringBuilder();
-        for (SfDialplanRule r : rules) {
-            if (!r.enabled) {
-                continue;
-            }
-            exts.append("<extension name=\"").append(esc(r.name)).append("\">")
-                    .append("<condition field=\"destination_number\" expression=\"")
-                    .append(esc(r.destination)).append("\">")
-                    .append("<action application=\"set\" data=\"absolute_codec_string=OPUS,G722,PCMA,PCMU\"/>")
-                    .append("<action application=\"set\" data=\"bypass_media=false\"/>")
-                    .append("<action application=\"export\" data=\"nolocal:bypass_media=false\"/>")
-                    .append("<action application=\"set\" data=\"elisa_rtp_redirect=true\"/>")
-                    .append("<action application=\"bridge\" data=\"").append(esc(r.action)).append("\"/>")
-                    .append("</condition></extension>");
-        }
+    /**
+     * One extension for every call: codec settings, then park (no answer). The admin's
+     * {@code SfDialplanRule}s are not FreeSWITCH bridge actions any more; the core
+     * evaluates them as routing rules when it handles {@code CHANNEL_PARK}.
+     */
+    String dialplanXml() {
         return """
                 <?xml version="1.0" encoding="UTF-8"?>
                 <document type="freeswitch/xml">
                   <section name="dialplan">
-                    <context name="public">%s</context>
+                    <context name="public">
+                      <extension name="elisa-park">
+                        <condition field="destination_number" expression="^.*$">
+                          <action application="set" data="absolute_codec_string=OPUS,G722,PCMA,PCMU"/>
+                          <action application="set" data="bypass_media=false"/>
+                          <action application="export" data="nolocal:bypass_media=false"/>
+                          <action application="set" data="elisa_rtp_redirect=true"/>
+                          <action application="set" data="park_timeout=%d"/>
+                          <action application="park"/>
+                        </condition>
+                      </extension>
+                    </context>
                   </section>
                 </document>
-                """.formatted(exts);
+                """.formatted(Math.max(1L, parkTimeoutSeconds));
     }
 
     private static String notFound(String section) {

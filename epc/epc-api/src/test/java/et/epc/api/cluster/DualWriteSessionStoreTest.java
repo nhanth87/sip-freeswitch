@@ -39,10 +39,10 @@ class DualWriteSessionStoreTest {
                 return List.of();
             }
         }, same);
-        SessionKeys keys = new SessionKeys(new Imsi("001010000000001"), "internet", new BearerId(5));
+        SessionKeys keys = new SessionKeys(new Imsi("001010000000001"), new BearerId(5));
         String id = SessionCheckpoint.sgwId(keys);
         store.put(new SessionCheckpoint(
-                id, "sgw", keys.imsi().digits(), keys.apn(), 5,
+                id, "sgw", keys.imsi().digits(), "internet", 5,
                 "epc-1", 1L, "", null, null, null, 1L, "1", 1, 1L));
         store.remove(id);
         assertEquals(2, sink.size());
@@ -54,9 +54,9 @@ class DualWriteSessionStoreTest {
         HeapSessionStore hot = new HeapSessionStore();
         HeapDurableSink durable = new HeapDurableSink();
         DualWriteSessionStore store = new DualWriteSessionStore(hot, durable, Runnable::run);
-        SessionKeys keys = new SessionKeys(new Imsi("001010000000001"), "internet", new BearerId(5));
+        SessionKeys keys = new SessionKeys(new Imsi("001010000000001"), new BearerId(5));
         SessionCheckpoint cp = new SessionCheckpoint(
-                SessionCheckpoint.sgwId(keys), "sgw", keys.imsi().digits(), keys.apn(), 5,
+                SessionCheckpoint.sgwId(keys), "sgw", keys.imsi().digits(), "internet", 5,
                 "epc-1", 1L, "", null, null, null, 1L, "1", 0x11, 1L);
         durable.checkpoint(cp);
         assertEquals(0x11, store.findByS11cTeid(0x11).orElseThrow().s11cTeid());

@@ -3,6 +3,8 @@ package et.elisa.cluster;
 import et.elisa.cmp.SipCallIds;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
+import et.elisa.bootstrap.StartupOrder;
+import io.quarkus.runtime.Startup;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import java.util.ArrayList;
@@ -14,6 +16,7 @@ import org.apache.logging.log4j.Logger;
 
 
 /** P2 hot map: keyed by fs_uuid and sip_call_id (dual keys → same CallSession). */
+@Startup(StartupOrder.BEFORE_BOOTSTRAP)
 @ApplicationScoped
 public class CallSessionStore {
 
@@ -29,7 +32,7 @@ public class CallSessionStore {
             return;
         }
         cache = cluster.cache(ElisaInfinispanManager.CACHE_CALL_SESSIONS);
-        LOG.info("CallSessionStore ready mode=%s", cluster.modeLabel());
+        LOG.info("CallSessionStore ready mode={}", cluster.modeLabel());
     }
 
     @PreDestroy

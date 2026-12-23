@@ -14,7 +14,7 @@ import org.junit.jupiter.api.Test;
 class SessionCheckpointTest {
 
     private static SessionKeys keys() {
-        return new SessionKeys(new Imsi("001010000000001"), "internet", new BearerId(7));
+        return new SessionKeys(new Imsi("001010000000001"), new BearerId(7));
     }
 
     private static SessionCheckpoint cp() {
@@ -26,8 +26,8 @@ class SessionCheckpointTest {
 
     @Test
     void sgwAndPgwIdsAreNamespaced() {
-        assertEquals("sgw|001010000000001/internet/7", SessionCheckpoint.sgwId(keys()));
-        assertEquals("pgw|001010000000001/internet/7", SessionCheckpoint.pgwId(keys()));
+        assertEquals("sgw|001010000000001/7", SessionCheckpoint.sgwId(keys()));
+        assertEquals("pgw|001010000000001/7", SessionCheckpoint.pgwId(keys()));
     }
 
     @Test
@@ -35,7 +35,16 @@ class SessionCheckpointTest {
         SessionCheckpoint c = cp();
         assertEquals("001010000000001", c.imsi().digits());
         assertEquals(7, c.keys().defaultBearer().ebi());
-        assertEquals("internet", c.keys().apn());
+        assertEquals("internet", c.apn(), "the APN stays data of the PDN connection");
+    }
+
+    @Test
+    void arpIsKeptForTheDownlinkDataNotification() {
+        SessionCheckpoint withArp = cp().withArp(0x64);
+        assertEquals(0x64, withArp.arp());
+        assertEquals(0, cp().arp(), "rows from before the ARP column read 0 = not known");
+        assertEquals(0x64, withArp.withControlPeers(null, null, null, null, 0).arp(),
+                "control peers must not drop the ARP");
     }
 
     @Test

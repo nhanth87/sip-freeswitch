@@ -3,19 +3,33 @@ package et.epc.up.linux;
 import java.time.Instant;
 import java.util.Objects;
 
-/** On-demand URR counter snapshot (PFCP Query-URR). Does not advance the report baseline. */
-public record LinuxUrrUsage(String urrId, long cumulativeBytes, long baselineBytes, Instant sampledAt) {
+/**
+ * On-demand URR counter snapshot (PFCP Query URR, TS 29.244 §7.5.4.10): cumulative bytes per
+ * direction plus the last reported baseline. Does not advance the baseline.
+ */
+public record LinuxUrrUsage(UrrKey key,
+                            long uplinkCumulativeBytes,
+                            long downlinkCumulativeBytes,
+                            long uplinkBaselineBytes,
+                            long downlinkBaselineBytes,
+                            Instant sampledAt) {
 
     public LinuxUrrUsage {
-        Objects.requireNonNull(urrId, "urrId");
+        Objects.requireNonNull(key, "key");
         Objects.requireNonNull(sampledAt, "sampledAt");
-        if (cumulativeBytes < 0 || baselineBytes < 0) {
+        if (uplinkCumulativeBytes < 0 || downlinkCumulativeBytes < 0
+                || uplinkBaselineBytes < 0 || downlinkBaselineBytes < 0) {
             throw new IllegalArgumentException("byte counts must be non-negative");
         }
     }
 
-    /** Bytes accumulated since the last reported baseline. */
-    public long deltaBytes() {
-        return cumulativeBytes - baselineBytes;
+    /** Uplink bytes accumulated since the last reported baseline. */
+    public long deltaUplinkBytes() {
+        return uplinkCumulativeBytes - uplinkBaselineBytes;
+    }
+
+    /** Downlink bytes accumulated since the last reported baseline. */
+    public long deltaDownlinkBytes() {
+        return downlinkCumulativeBytes - downlinkBaselineBytes;
     }
 }

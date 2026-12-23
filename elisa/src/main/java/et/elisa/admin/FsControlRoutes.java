@@ -30,16 +30,18 @@ public class FsControlRoutes {
     public Response page(@HeaderParam("Cookie") String cookie,
                          @HeaderParam("X-SF-Admin-Key") String key,
                          @QueryParam("key") String keyQ) {
-        if (!isOperator(cookie, key, keyQ)) {
+        AdminAccess.Principal p = principal(cookie, key, keyQ);
+        if (!p.operator()) {
             return Response.seeOther(java.net.URI.create("/admin/login")).build();
         }
-        PortalAuthService.Session session = auth.resolve(cookie).orElse(null);
-        boolean keyOk = apiKey != null && (apiKey.equals(key) || apiKey.equals(keyQ));
-        Map<String, String> vars = nav.vars(session, "/admin/fs-control", keyOk);
+        Map<String, String> vars = nav.vars(p.session(), "/admin/fs-control", p.apiKey());
+        vars.put("{{CSRF_TOKEN}}", AdminAccess.csrfToken(p, apiKey));
         vars.put("{{SUCCESS_BANNER}}", "");
         vars.put("{{NOTICE}}", "");
         vars.put("{{CONF_ROOT}}", AdminPageRenderer.esc(conf.confRoot().toString()));
         vars.put("{{CONF_OK}}", conf.confRootExists() ? "yes" : "no");
+        vars.put("{{CONF_SOURCE}}", AdminPageRenderer.esc(conf.confRootSource().label));
+        vars.put("{{CONF_TREE}}", conf.confRootIsFsTree() ? "yes" : "no");
         return Response.ok(pages.page("fs-control.html", vars), MediaType.TEXT_HTML)
                 .header("Cache-Control", "no-store")
                 .header("Vary", "HX-Request")
@@ -52,9 +54,7 @@ public class FsControlRoutes {
     public Response detail(@HeaderParam("Cookie") String cookie,
                            @HeaderParam("X-SF-Admin-Key") String key,
                            @QueryParam("key") String keyQ) {
-        if (!isOperator(cookie, key, keyQ)) {
-            return Response.status(403).entity("<p class=\"hint\">forbidden</p>").build();
-        }
+        AdminAccess.requireOperator(principal(cookie, key, keyQ));
         Map<String, Object> st = fs.status();
         boolean live = Boolean.TRUE.equals(st.get("eslLive")) || "true".equalsIgnoreCase(String.valueOf(st.get("eslLive")));
         String status = esl.api("status");
@@ -81,9 +81,7 @@ public class FsControlRoutes {
                          @HeaderParam("Cookie") String cookie,
                          @HeaderParam("X-SF-Admin-Key") String key,
                          @QueryParam("key") String keyQ) {
-        if (!isOperator(cookie, key, keyQ)) {
-            return Response.status(403).entity("<p class=\"hint\">forbidden</p>").build();
-        }
+        AdminAccess.requireOperator(principal(cookie, key, keyQ));
         try {
             String rel = path == null || path.isBlank() ? "" : path;
             List<Map<String, String>> entries = conf.list(rel);
@@ -127,9 +125,7 @@ public class FsControlRoutes {
                          @HeaderParam("Cookie") String cookie,
                          @HeaderParam("X-SF-Admin-Key") String key,
                          @QueryParam("key") String keyQ) {
-        if (!isOperator(cookie, key, keyQ)) {
-            return Response.status(403).entity(Map.of("ok", false, "message", "forbidden")).build();
-        }
+        AdminAccess.requireOperator(principal(cookie, key, keyQ));
         try {
             String content = conf.readFile(path);
             return Response.ok(Map.of("ok", true, "path", path == null ? "" : path, "content", content)).build();
@@ -145,10 +141,11 @@ public class FsControlRoutes {
     public Response saveFile(Map<String, String> body,
                              @HeaderParam("Cookie") String cookie,
                              @HeaderParam("X-SF-Admin-Key") String key,
-                             @QueryParam("key") String keyQ) {
-        if (!isOperator(cookie, key, keyQ)) {
-            return Response.status(403).entity(Map.of("ok", false, "message", "forbidden")).build();
-        }
+                             @QueryParam("key") String keyQ,
+                             @HeaderParam("X-SF-CSRF") String csrfHeader) {
+        AdminAccess.Principal p = principal(cookie, key, keyQ);
+        AdminAccess.requireOperator(p);
+        AdminAccess.requireCsrf(p, null, csrfHeader);
         try {
             String path = body == null ? null : body.get("path");
             String content = body == null ? null : body.get("content");
@@ -166,10 +163,11 @@ public class FsControlRoutes {
     public Response mkdir(Map<String, String> body,
                           @HeaderParam("Cookie") String cookie,
                           @HeaderParam("X-SF-Admin-Key") String key,
-                          @QueryParam("key") String keyQ) {
-        if (!isOperator(cookie, key, keyQ)) {
-            return Response.status(403).entity(Map.of("ok", false, "message", "forbidden")).build();
-        }
+                          @QueryParam("key") String keyQ,
+                          @HeaderParam("X-SF-CSRF") String csrfHeader) {
+        AdminAccess.Principal p = principal(cookie, key, keyQ);
+        AdminAccess.requireOperator(p);
+        AdminAccess.requireCsrf(p, null, csrfHeader);
         try {
             String path = body == null ? null : body.get("path");
             conf.mkdir(path);
@@ -184,19 +182,31 @@ public class FsControlRoutes {
     @Produces(MediaType.APPLICATION_JSON)
     public Response softReload(@HeaderParam("Cookie") String cookie,
                                @HeaderParam("X-SF-Admin-Key") String key,
-                               @QueryParam("key") String keyQ) {
-        if (!isOperator(cookie, key, keyQ)) {
-            return Response.status(403).entity(Map.of("ok", false, "message", "forbidden")).build();
-        }
-        String reload = esl.api("reloadxml");
-        String rescan = esl.api("sofia profile external rescan");
-        boolean ok = !reload.startsWith("-ERR");
+                               @QueryParam("key") String keyQ,
+                               @HeaderParam("X-SF-CSRF") String csrfHeader) {
+        AdminAccess.Principal p = principal(cookie, key, keyQ);
+        AdminAccess.requireOperator(p);
+        AdminAccess.requireCsrf(p, null, csrfHeader);
+        return Response.ok(softReloadResult(esl.api("reloadxml"),
+                esl.api("sofia profile external rescan"))).build();
+    }
+
+    /**
+     * S10.2: the toast used to claim success even when the sofia rescan answered
+     * {@code -ERR}. Both commands must succeed for {@code ok}.
+     */
+    static Map<String, Object> softReloadResult(String reload, String rescan) {
+        boolean reloadOk = reload != null && !reload.startsWith("-ERR");
+        boolean rescanOk = rescan != null && !rescan.startsWith("-ERR");
+        boolean ok = reloadOk && rescanOk;
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", ok);
-        out.put("message", ok ? "Soft reload done" : reload);
+        out.put("message", ok ? "Soft reload done (reloadxml + sofia rescan)"
+                : !reloadOk ? "Soft reload failed: reloadxml " + reload
+                : "Soft reload failed: sofia rescan " + rescan);
         out.put("reloadxml", reload);
         out.put("rescan", rescan);
-        return Response.ok(out).build();
+        return out;
     }
 
     @POST
@@ -204,27 +214,21 @@ public class FsControlRoutes {
     @Produces(MediaType.APPLICATION_JSON)
     public Response hardRestart(@HeaderParam("Cookie") String cookie,
                                 @HeaderParam("X-SF-Admin-Key") String key,
-                                @QueryParam("key") String keyQ) {
-        if (!isOperator(cookie, key, keyQ)) {
-            return Response.status(403).entity(Map.of("ok", false, "message", "forbidden")).build();
-        }
+                                @QueryParam("key") String keyQ,
+                                @HeaderParam("X-SF-CSRF") String csrfHeader) {
+        AdminAccess.Principal p = principal(cookie, key, keyQ);
+        AdminAccess.requireOperator(p);
+        AdminAccess.requireCsrf(p, null, csrfHeader);
         try {
-            return Response.ok(conf.hardRestart()).build();
+            Map<String, Object> result = conf.hardRestart();
+            boolean ok = Boolean.TRUE.equals(result.get("ok"));
+            return (ok ? Response.ok(result) : Response.status(502).entity(result)).build();
         } catch (Exception ex) {
             return Response.status(500).entity(Map.of("ok", false, "message", ex.getMessage())).build();
         }
     }
 
-    private boolean isOperator(String cookie, String key, String keyQ) {
-        PortalAuthService.Session session = auth.resolve(cookie).orElse(null);
-        boolean keyOk = apiKey != null && (apiKey.equals(key) || apiKey.equals(keyQ));
-        return PortalAuthService.mayOperate(session, keyOk);
-    }
-
-    private static String truncate(String s, int n) {
-        if (s == null) {
-            return "";
-        }
-        return s.length() <= n ? s : s.substring(0, n) + "…";
+    private AdminAccess.Principal principal(String cookie, String key, String keyQ) {
+        return AdminAccess.resolve(auth, apiKey, cookie, key, keyQ);
     }
 }

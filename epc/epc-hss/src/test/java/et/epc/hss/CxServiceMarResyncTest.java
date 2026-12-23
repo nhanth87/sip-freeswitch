@@ -28,6 +28,9 @@ import org.junit.jupiter.api.Test;
 class CxServiceMarResyncTest {
 
     private static final Imsi IMSI = new Imsi("001010000000001");
+    private static final String NAME = "sip:scscf.ims.lab:5060";
+    private static final String ORIGIN_HOST = "scscf-peer.ims.lab";
+    private static final String ORIGIN_REALM = "ims.lab";
     private static final SecureRandom RNG = new SecureRandom();
 
     private HeapHssRepository repo;
@@ -66,8 +69,9 @@ class CxServiceMarResyncTest {
         byte[] ki = Bytes.parseHex("465b5ce8b199b49faa5f0a2ee238a6bc");
         byte[] opc = Bytes.parseHex("cd63cb71954a9f4fd48a2d31a7b7fba1");
         byte[] auts = autsFor(ki, opc, rand, 1000);
+        repo.setImsScscf(IMSI, NAME);
 
-        CxService.CxResult r = cx.mar(IMSI.digits(), null, 1, rand, auts);
+        CxService.CxResult r = cx.mar(IMSI.digits(), null, NAME, ORIGIN_HOST, ORIGIN_REALM, 1, rand, auts);
         assertEquals(CxAvp.SUCCESS, r.resultCode());
         assertNotNull(r.avps().get(CxAvp.SIP_AUTHENTICATE));
         // HE adopted SQN_MS=1000 (ahead of 0) and reserved the next SQN for the vector.
@@ -75,38 +79,45 @@ class CxServiceMarResyncTest {
     }
 
     @Test
-    void marResyncWithBadMacSAnswers4181WithNoSqnConsumed() {
+    void marResyncWithBadMacSAnswersUnableToComplyWithNoSqnConsumed() {
         byte[] rand = random16();
         byte[] ki = Bytes.parseHex("465b5ce8b199b49faa5f0a2ee238a6bc");
         byte[] opc = Bytes.parseHex("cd63cb71954a9f4fd48a2d31a7b7fba1");
         byte[] auts = autsFor(ki, opc, rand, 1000);
         auts[13] ^= 0x01;
+        repo.setImsScscf(IMSI, NAME);
 
-        CxService.CxResult r = cx.mar(IMSI.digits(), null, 1, rand, auts);
-        assertEquals(CxAvp.AUTHENTICATION_DATA_UNAVAILABLE, r.resultCode());
+        CxService.CxResult r = cx.mar(IMSI.digits(), null, NAME, ORIGIN_HOST, ORIGIN_REALM, 1, rand, auts);
+        assertEquals(CxAvp.UNABLE_TO_COMPLY, r.resultCode());
         assertEquals(0, repo.find(IMSI).orElseThrow().sqn());
     }
 
     @Test
-    void marResyncMissingRandAnswers4181() {
+    void marResyncOfWrongLengthAnswersUnableToComply() {
+        repo.setImsScscf(IMSI, NAME);
         byte[] auts = new byte[14];
-        CxService.CxResult r = cx.mar(IMSI.digits(), null, 1, null, auts);
-        assertEquals(CxAvp.AUTHENTICATION_DATA_UNAVAILABLE, r.resultCode());
+        CxService.CxResult r = cx.mar(IMSI.digits(), null, NAME, ORIGIN_HOST, ORIGIN_REALM, 1, null, auts);
+        assertEquals(CxAvp.UNABLE_TO_COMPLY, r.resultCode());
         assertEquals(0, repo.find(IMSI).orElseThrow().sqn());
     }
 
+    /**
+     * TS 29.229 §6.2.2.12 + §6.2: a Cx-defined 5012 is carried in
+     * Experimental-Result, not as base Result-Code; RFC 6733 §7.1 names the same value
+     * as base DIAMETER_UNABLE_TO_COMPUTE, but Cx §6.2 governs this Cx answer.
+     */
     @Test
-    void mar4181IsExperimentalResult() {
-        var answer = CxService.CxResult.error(CxAvp.AUTHENTICATION_DATA_UNAVAILABLE)
-                .toAnswer("sess", 303, 9L, 10L);
-        assertEquals(0L, answer.resultCode(), "no Result-Code AVP on a 4181 MAA");
-        DiameterAvp exp = answer.avpsStructured().stream()
-                .filter(a -> a.code() == CxAvp.EXPERIMENTAL_RESULT).findFirst().orElseThrow();
-        assertEquals(10_415L, exp.children().stream().filter(c -> c.code() == CxAvp.VENDOR_ID)
-                .findFirst().orElseThrow().asUnsigned32());
-        assertEquals(4181L, exp.children().stream()
-                .filter(c -> c.code() == CxAvp.EXPERIMENTAL_RESULT_CODE).findFirst()
-                .orElseThrow().asUnsigned32());
+    void unableToComplyIsExperimentalResultForCxCommand() {
+        var answer = CxService.CxResult.error(CxAvp.UNABLE_TO_COMPLY).toAnswer("s", 303, 1, 2);
+        assertEquals(0L, answer.resultCode(),
+                "TS 29.229 §6.2: Cx-defined 5012 uses Experimental-Result, not base Result-Code");
+        long exp = answer.avpsStructured().stream()
+                .filter(a -> a.code() == CxAvp.EXPERIMENTAL_RESULT)
+                .findFirst().orElseThrow().children().stream()
+                .filter(a -> a.code() == CxAvp.EXPERIMENTAL_RESULT_CODE)
+                .findFirst().orElseThrow().asUnsigned32();
+        assertEquals(CxAvp.UNABLE_TO_COMPLY, exp,
+                "TS 29.229 §6.2.2.12 / §6.2: 5012 is Cx-defined so Experimental-Result");
     }
 
     @Test
@@ -119,11 +130,11 @@ class CxServiceMarResyncTest {
         assertEquals(3, items.size());
         Set<String> challenges = new HashSet<>();
         for (DiameterAvp item : items) {
-            String auth = item.children().stream()
+            byte[] auth = item.children().stream()
                     .filter(c -> c.code() == CxAvp.SIP_AUTHENTICATE).findFirst()
-                    .orElseThrow().asUtf8();
-            assertEquals(64, auth.length(), "SIP-Authenticate = RAND(32hex)‖AUTN(32hex)");
-            assertTrue(challenges.add(auth.substring(0, 32)), "each item needs its own RAND");
+                    .orElseThrow().asOctets();
+            assertEquals(32, auth.length, "SIP-Authenticate = RAND ‖ AUTN, binary (TS 29.229 §6.3.10)");
+            assertTrue(challenges.add(Bytes.toHex(auth).substring(0, 32)), "each item needs its own RAND");
         }
         assertEquals(Sqn.next(Sqn.next(Sqn.next(0))), repo.find(IMSI).orElseThrow().sqn());
     }

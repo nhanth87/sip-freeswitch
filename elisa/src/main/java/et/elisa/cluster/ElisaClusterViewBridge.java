@@ -43,7 +43,7 @@ public class ElisaClusterViewBridge {
         }
         listener = new ViewListener(cluster, recovery);
         manager.addListener(listener);
-        LOG.info("ElisaClusterViewBridge attached cluster=%s node=%s",
+        LOG.info("ElisaClusterViewBridge attached cluster={} node={}",
                 cluster.clusterName(), cluster.nodeId());
     }
 
@@ -118,7 +118,7 @@ public class ElisaClusterViewBridge {
             boolean primary = !newIds.isEmpty();
             ClusterView view = new ClusterView(local, newIds, departed, primary);
             if (!departed.isEmpty()) {
-                LOG.info("ISPN view change local=%s departed=%s members=%s", local, departed, newIds);
+                LOG.info("ISPN view change local={} departed={} members={}", local, departed, newIds);
             }
             recovery.onClusterViewChange(view);
         }

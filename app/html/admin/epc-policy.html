@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>ELISA EPC policy</title>
+  <script>(function(){try{var t=localStorage.getItem('sf-theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);else document.documentElement.setAttribute('data-theme','dark')}catch(e){document.documentElement.setAttribute('data-theme','dark')}})()</script>
+  <link rel="stylesheet" href="/admin/static/admin.css"/>
+  <script src="/admin/static/htmx.min.js"></script>
+  <script defer src="/admin/static/sf-shell.js"></script>
+  <script defer src="/admin/static/epc-console.js"></script>
+  <script defer src="/admin/static/alpine.min.js"></script>
+</head>
+<body class="sf-app" x-data="sfShell()">
+<div class="sf-layout" :class="{'rail-collapsed': railCollapsed, 'rail-open': mobileOpen}">
+  {{NAV_RAIL}}
+  <div class="sf-content">
+    <div class="sf-topbar">
+      <div style="display:flex;gap:.75rem;align-items:center">
+        <button type="button" class="btn btn-ghost" @click="toggleMobile()" aria-label="Menu">☰</button>
+        <span class="hx-live-badge">EPC</span>
+      </div>
+      <div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap">{{AUTH_NAV}}</div>
+    </div>
+    <main class="sf-main">
+      <p class="eyebrow">EPC core · PCRF</p>
+      <div class="ops-section-indent">
+        <h1>PCC policy</h1>
+        <p class="hint">PCC rules per APN (TS 29.212 §4.5.2, PCRF-initiated provisioning). A rule write is pushed to
+          the Gx sessions the API reports; a delete invalidates the cached decisions of that APN.</p>
+
+        <form class="panel" style="margin:1rem 0;display:flex;gap:.5rem;align-items:end;max-width:36rem"
+              hx-get="/admin/epc/partial/policy" hx-target="#epc-policy-list" hx-swap="innerHTML">
+          <label style="flex:1;margin:0">APN filter
+            <input name="apn" class="mono" placeholder="internet" autocomplete="off"/>
+          </label>
+          <button class="btn btn-line" type="submit">Filter</button>
+        </form>
+
+        <div id="epc-policy-list" hx-get="/admin/epc/partial/policy" hx-trigger="load" hx-swap="innerHTML">
+          <p class="hint">loading PCC rules…</p>
+        </div>
+
+        <section class="panel" style="margin:1.5rem 0">
+          <h2>Create / replace rule</h2>
+          <form hx-post="/admin/epc/policy" hx-target="#res-policy" hx-swap="innerHTML"
+                style="display:grid;gap:.5rem;max-width:44rem">
+            <input type="hidden" name="csrf" value="{{CSRF}}"/>
+            <div class="epc-form-grid">
+              <label>APN <input name="apn" class="mono" required placeholder="internet"/></label>
+              <label>Rule name <input name="name" class="mono" required placeholder="gold"/></label>
+              <label>QCI <input name="qci" class="mono" value="9"/></label>
+              <label>ARP <input name="arp" class="mono" value="8"/></label>
+              <label>MBR UL bps <input name="mbrUl" class="mono" value="0"/></label>
+              <label>MBR DL bps <input name="mbrDl" class="mono" value="0"/></label>
+              <label>GBR UL bps <input name="gbrUl" class="mono" value="0"/></label>
+              <label>GBR DL bps <input name="gbrDl" class="mono" value="0"/></label>
+              <label>Rating group <input name="ratingGroup" class="mono"/></label>
+              <label>Service id <input name="serviceId" class="mono"/></label>
+            </div>
+            <label>Flow description (JSON array) <textarea name="flowDescription" class="mono" rows="2">[]</textarea></label>
+            <label><input type="checkbox" name="preemptCap" value="true"/> Preemption capability</label>
+            <label><input type="checkbox" name="preemptVuln" value="true" checked/> Preemption vulnerability</label>
+            <label><input type="checkbox" name="gatingOpen" value="true" checked/> Gating open</label>
+            <button class="btn btn-primary" type="submit">Save rule</button>
+          </form>
+          <div id="res-policy"></div>
+        </section>
+
+        <section class="panel" style="margin:1.5rem 0">
+          <h2>Delete rule</h2>
+          <form hx-post="/admin/epc/policy/delete" hx-target="#res-policy-delete" hx-swap="innerHTML"
+                style="display:grid;gap:.5rem;max-width:32rem">
+            <input type="hidden" name="csrf" value="{{CSRF}}"/>
+            <div class="epc-form-grid">
+              <label>APN <input name="apn" class="mono" required/></label>
+              <label>Rule name <input name="name" class="mono" required/></label>
+            </div>
+            <label><input type="checkbox" name="confirm" value="delete" required/> I understand the rule is deleted.</label>
+            <button class="btn btn-danger" type="submit">Delete rule</button>
+          </form>
+          <div id="res-policy-delete"></div>
+        </section>
+      </div>
+    </main>
+  </div>
+</div>
+</body>
+</html>

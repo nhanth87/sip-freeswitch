@@ -3,6 +3,7 @@ package et.elisa.ims.hss;
 import et.elisa.ims.aka.AkaMd5;
 import et.elisa.ims.config.ImsRoleFlags;
 import et.elisa.ims.cx.CxCodec;
+import et.elisa.ims.cx.CxUserData;
 import et.elisa.persist.ImsBinding;
 import et.elisa.persist.ImsSubscriber;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -20,6 +21,7 @@ public class HssLiteService {
 
     @Inject ImsRoleFlags roles;
     @Inject et.elisa.security.ImsSecretStore secrets;
+    @Inject ScscfRouteStore scscfRoutes;
 
     @ConfigProperty(name = "sf.cluster.node-id", defaultValue = "elisa-1")
     String nodeId;
@@ -132,39 +134,80 @@ public class HssLiteService {
     }
 
     /**
-     * Cx MAR → MAA (TS 29.228 §6.3, TS 29.229). One fresh authentication vector per request:
+     * Cx MAR → MAA (TS 29.228 §6.3.1, TS 29.229). One fresh authentication vector per request:
      * the SQN is reserved atomically in Postgres by TS 33.102 Annex C rules (SEQ + 1, cyclic
      * IND) before the vector is built, so concurrent MARs never share an SQN and an unused
-     * vector still advances SEQ_HE. With {@code randAutsHex} (synchronisation failure) the
-     * HSS first verifies AUTS and adopts SQN_MS when it is ahead (§6.3.5).
+     * vector still advances SEQ_HE.
+     *
+     * <p>The caller supplies the Server-Name and the Origin-Host/Realm of the Diameter
+     * dialogue: step 5 stores them, step 4 compares the S-CSCF name on a synchronisation
+     * failure. With {@code randAutsHex} the HSS processes AUTS exactly as TS 33.102 §6.3.5
+     * says: first the range check, and only when that fails the MAC-S verification and
+     * {@code SQN_HE := SQN_MS}.</p>
      */
     @Transactional
     public Map<Integer, String> handleMar(String impi, String impu, String callId, String randAutsHex) {
-        ImsSubscriber sub = findByImpi(impi).orElse(null);
+        return handleMar(impi, impu, null, null, null, callId, randAutsHex);
+    }
+
+    @Transactional
+    public Map<Integer, String> handleMar(String impi, String impu, String serverName,
+                                          String originHost, String originRealm,
+                                          String callId, String randAutsHex) {
+        IdentityCheck check = checkIdentities(impi, impu);
+        if (check == IdentityCheck.USER_UNKNOWN) {
+            return Map.of(CxCodec.RESULT_CODE, "5001");
+        }
+        if (check == IdentityCheck.IDENTITIES_DONT_MATCH) {
+            return Map.of(CxCodec.RESULT_CODE, "5002");
+        }
+        ImsSubscriber sub = findByImpi(impi).or(() -> findByImpu(impu)).orElse(null);
         if (sub == null || !sub.enabled) {
             return Map.of(CxCodec.RESULT_CODE, "5001");
         }
         // W2-a fail-closed: auth material only from AES-wrapped ims_secret.
         et.elisa.security.ImsSecretStore.StoredSecret material =
-                secrets.find(impi).orElse(null);
+                secrets.find(sub.impi).orElse(null);
         if (material == null) {
             return Map.of(CxCodec.RESULT_CODE, "5001");
         }
         byte[] ki = material.ki();
         byte[] opc = material.opc();
         if (randAutsHex != null && !randAutsHex.isBlank()) {
+            // TS 29.228 §6.3.1 step 4: received S-CSCF name must equal the stored one.
+            // Steps 4-5 speak of the name stored for the IMS subscription, so another IMPU
+            // of the same implicit set still finds the route of the last MAR.
+            ScscfRoute stored = scscfRoutes == null ? null
+                    : scscfRoutes.find(impi, impu).or(() -> scscfRoutes.findByImpi(impi)).orElse(null);
+            if (serverName == null || serverName.isBlank() || stored == null
+                    || !CxCodec.sameSipUri(serverName, stored.scscfName())) {
+                return Map.of(CxCodec.RESULT_CODE, "5012"); // DIAMETER_UNABLE_TO_COMPLY
+            }
             byte[] randAuts = AkaMd5.parseHex(randAutsHex);
             if (randAuts.length != 30) {
-                return Map.of(CxCodec.RESULT_CODE, "5004"); // DIAMETER_INVALID_AVP_VALUE
+                // TS 29.228 §6.3.1 (last paragraph): exceptions to the listed cases are
+                // DIAMETER_UNABLE_TO_COMPLY; TS 29.229 §6.3.11 fixes the length at 30 octets.
+                return Map.of(CxCodec.RESULT_CODE, "5012");
             }
-            try {
-                long sqnMs = et.epc.crypto.Auts.recoverSqnMs(ki, opc,
-                        java.util.Arrays.copyOfRange(randAuts, 0, 16),
-                        java.util.Arrays.copyOfRange(randAuts, 16, 30));
-                adoptSqnMs(impi, sqnMs);
-            } catch (IllegalArgumentException badAuts) {
-                return Map.of(CxCodec.RESULT_CODE, "4001"); // DIAMETER_AUTHENTICATION_REJECTED
+            byte[] rand = java.util.Arrays.copyOfRange(randAuts, 0, 16);
+            byte[] auts = java.util.Arrays.copyOfRange(randAuts, 16, 30);
+            long sqnMs = concealedSqnMs(ki, opc, rand, auts);
+            // TS 33.102 §6.3.5 step 2/3: in range → step 6, no verification, no reset.
+            if (!usimWouldAccept(et.epc.crypto.Sqn.next(sub.sqn), sqnMs)) {
+                long verified;
+                try {
+                    verified = et.epc.crypto.Auts.recoverSqnMs(ki, opc, rand, auts);
+                } catch (IllegalArgumentException badAuts) {
+                    // TS 29.228 §6.3.1 (last paragraph): UNABLE_TO_COMPLY, not AUTHENTICATION_REJECTED.
+                    return Map.of(CxCodec.RESULT_CODE, "5012");
+                }
+                resetSqnTo(impi, verified);
             }
+        }
+        // TS 29.228 §6.3.1 step 5: store the S-CSCF name, and the Origin-Host route of the
+        // dialogue (§8.1.1) that a later RTR/PPR must be addressed to.
+        if (serverName != null && !serverName.isBlank() && scscfRoutes != null) {
+            scscfRoutes.save(impi, impu, new ScscfRoute(serverName, originHost, originRealm));
         }
         byte[] amf = AkaMd5.parseHex(sub.amf == null ? "8000" : sub.amf);
         AkaMd5.Vector v = AkaMd5.generate(ki, opc, amf, reserveSqn(impi));
@@ -183,14 +226,98 @@ public class HssLiteService {
         return ((Number) sqn).longValue();
     }
 
-    /** §6.3.5 — after a verified AUTS the HE never issues an SQN below SQN_MS. */
-    void adoptSqnMs(String impi, long sqnMs) {
+    /**
+     * TS 33.102 §6.3.5 step 5: after a verified AUTS, {@code SQN_HE := SQN_MS}. This is an
+     * assignment, not {@code GREATEST}: the USIM only failed because the next SQN_HE was
+     * outside the range it accepts (Annex C.2), so a larger HE value would keep failing.
+     */
+    static final String RESET_SQN_SQL =
+            "UPDATE ims_subscriber SET sqn = ?1, updated_at = now() WHERE impi = ?2";
+
+    void resetSqnTo(String impi, long sqnMs) {
         ImsSubscriber.getEntityManager()
-                .createNativeQuery("UPDATE ims_subscriber SET sqn = GREATEST(sqn, ?1), updated_at = now() "
-                        + "WHERE impi = ?2")
+                .createNativeQuery(RESET_SQN_SQL)
                 .setParameter(1, sqnMs)
                 .setParameter(2, impi)
                 .executeUpdate();
+    }
+
+    /** Δ of TS 33.102 Annex C.2.1; the Annex C.3 profiles use {@code Δ = 2^28}. */
+    static final long DELTA = 1L << 28;
+
+    /**
+     * TS 33.102 §6.3.5 step 1: SQN_MS from Conc(SQN_MS) = AUTS[0..5] XOR f5*(RAND), before
+     * any MAC-S check.
+     */
+    static long concealedSqnMs(byte[] ki, byte[] opc, byte[] rand, byte[] auts) {
+        if (auts == null || auts.length != 14 || rand == null || rand.length != 16) {
+            throw new IllegalArgumentException("AUTS must be 14 octets over a 16-octet RAND");
+        }
+        et.epc.crypto.Milenage.Result f5 = et.epc.crypto.Milenage.compute(
+                ki, opc, rand, new byte[6], new byte[] {0x00, 0x00});
+        return et.epc.crypto.Bytes.bytesToSqn(
+                et.epc.crypto.Bytes.xor(et.epc.crypto.Bytes.copy(auts, 0, 6), f5.aks()));
+    }
+
+    /** TS 33.102 §6.3.5 step 2 with Annex C.2.1 ({@code Δ}) and C.2.2 (a) ({@code SEQ > SEQ_MS}). */
+    static boolean usimWouldAccept(long sqn, long sqnMs) {
+        long seq = et.epc.crypto.Sqn.seq(sqn);
+        long seqMs = et.epc.crypto.Sqn.seq(sqnMs);
+        return seq > seqMs && seq - seqMs <= DELTA;
+    }
+
+    /** Outcome of the TS 29.228 identity association checks. */
+    enum IdentityCheck { ASSOCIATED, USER_UNKNOWN, IDENTITIES_DONT_MATCH }
+
+    /**
+     * TS 29.228 §6.3.1 steps 1-3 (also §6.1.1.1 steps 1-3 for UAR and §6.1.2.1 steps 1-2 for
+     * SAR): both identities exist, the public one is distinct, and it belongs to the private
+     * one's subscription. Never "IMPI OR IMPU, first hit wins".
+     */
+    IdentityCheck checkIdentities(String impi, String impu) {
+        // Exact identity kind only: an IMPI lookup must never be satisfied by an IMPU row
+        // (or an MSISDN) that happens to share the user part, and vice versa.
+        ImsSubscriber byImpi = impi == null || impi.isBlank()
+                ? null : findByImpi(impi.trim()).orElse(null);
+        if (impu == null || impu.isBlank()) {
+            return byImpi == null ? IdentityCheck.USER_UNKNOWN : IdentityCheck.ASSOCIATED;
+        }
+        ImsSubscriber byImpu = findByImpu(impu.trim())
+                .or(() -> impu.trim().regionMatches(true, 0, "sip:", 0, 4)
+                        ? Optional.empty() : findByImpu("sip:" + impu.trim()))
+                .orElse(null);
+        if (byImpi == null || byImpu == null) {
+            return IdentityCheck.USER_UNKNOWN;
+        }
+        if (byImpi != byImpu && (byImpi.id == null || !byImpi.id.equals(byImpu.id))) {
+            return IdentityCheck.IDENTITIES_DONT_MATCH;
+        }
+        return associated(byImpi, impu)
+                ? IdentityCheck.ASSOCIATED : IdentityCheck.IDENTITIES_DONT_MATCH;
+    }
+
+    /**
+     * S-CSCF face of the same association check (TS 29.228 §6.3.1 steps 1-3): true when the
+     * public identity belongs to the private identity's subscription. Used where the SAA
+     * profile cannot list every alias of the subscription.
+     */
+    @Transactional
+    public boolean identitiesAssociated(String impi, String impu) {
+        return checkIdentities(impi, impu) == IdentityCheck.ASSOCIATED;
+    }
+
+    /** True when {@code impu} is an identity of {@code sub}'s subscription (implicit set). */
+    static boolean associated(ImsSubscriber sub, String impu) {
+        String target = CxCodec.normalizeIdentity(impu);
+        if (target == null) {
+            return true;
+        }
+        if (target.equals(CxCodec.normalizeIdentity(sub.impu))
+                || target.equals(CxCodec.normalizeIdentity(sub.impi))) {
+            return true;
+        }
+        String user = CxCodec.identityUserPart(target);
+        return sub.msisdn != null && user.equals(sub.msisdn.trim());
     }
 
     public Optional<PendingAuth> takePending(String key) {
@@ -314,11 +441,12 @@ public class HssLiteService {
 
     @Transactional
     public Map<Integer, String> handleUar(String impi, String impu) {
-        if (findByImpi(impi).isEmpty()
-                && findByImpu(impu).isEmpty()
-                && resolveIdentity(impi).isEmpty()
-                && resolveIdentity(impu).isEmpty()) {
+        IdentityCheck check = checkIdentities(impi, impu);
+        if (check == IdentityCheck.USER_UNKNOWN) {
             return Map.of(CxCodec.RESULT_CODE, "5001");
+        }
+        if (check == IdentityCheck.IDENTITIES_DONT_MATCH) {
+            return Map.of(CxCodec.RESULT_CODE, "5002");
         }
         return CxCodec.uaaAvps(roles.scscfUri());
     }
@@ -337,10 +465,51 @@ public class HssLiteService {
 
     @Transactional
     public Map<Integer, String> handleSar(String impi, String impu) {
-        if (findByImpi(impi).isEmpty()) {
+        return handleSar(impi, impu, CxCodec.SAT_REGISTRATION);
+    }
+
+    /**
+     * SAR → SAA (TS 29.228 §6.1.6, TS 29.229 §6.1.6): the S-CSCF is assigned (or
+     * deregistered, types 4/5) and, while registered, receives the subscription
+     * User-Data XML built from the subscriber row (TS 29.228 Annex B).
+     */
+    @Transactional
+    public Map<Integer, String> handleSar(String impi, String impu, int assignmentType) {
+        IdentityCheck check = checkIdentities(impi, impu);
+        if (check == IdentityCheck.USER_UNKNOWN) {
             return Map.of(CxCodec.RESULT_CODE, "5001");
         }
-        return CxCodec.saaOk();
+        if (check == IdentityCheck.IDENTITIES_DONT_MATCH) {
+            return Map.of(CxCodec.RESULT_CODE, "5002");
+        }
+        ImsSubscriber sub = findByImpi(impi).or(() -> findByImpu(impu)).orElse(null);
+        if (sub == null) {
+            return Map.of(CxCodec.RESULT_CODE, "5001");
+        }
+        Map<Integer, String> m = new java.util.LinkedHashMap<>(CxCodec.saaOk());
+        if (assignmentType == CxCodec.SAT_REGISTRATION
+                || assignmentType == CxCodec.SAT_RE_REGISTRATION) {
+            m.put(CxCodec.USER_DATA, CxUserData.fromSubscriber(
+                    sub.impi, sub.impu, sub.msisdn, sub.ifcJson).toXml());
+            if (roles != null && roles.scscfUri() != null) {
+                m.put(CxCodec.SERVER_NAME, roles.scscfUri());
+            }
+        } else if (deregistersRoute(assignmentType) && scscfRoutes != null) {
+            // TS 29.228 §6.3.1 step 5 / §6.5.1.2: a full deregistration ends the stored
+            // S-CSCF name; the *_STORE_SERVER_NAME types keep it on purpose.
+            scscfRoutes.clear(impi, impu);
+        }
+        return m;
+    }
+
+    /** Server-Assignment-Type values that end the registration (TS 29.229 §6.3.15). */
+    static boolean deregistersRoute(int assignmentType) {
+        return assignmentType == CxCodec.SAT_TIMEOUT_DEREGISTRATION
+                || assignmentType == CxCodec.SAT_USER_DEREGISTRATION
+                || assignmentType == CxCodec.SAT_ADMINISTRATIVE_DEREGISTRATION
+                || assignmentType == CxCodec.SAT_AUTHENTICATION_FAILURE
+                || assignmentType == CxCodec.SAT_AUTHENTICATION_TIMEOUT
+                || assignmentType == CxCodec.SAT_DEREGISTRATION_TOO_MUCH_DATA;
     }
 
     public String nodeId() {

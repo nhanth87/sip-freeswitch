@@ -5,9 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <title>ELISA Directory</title>
   <script>(function(){try{var t=localStorage.getItem('sf-theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);else document.documentElement.setAttribute('data-theme','dark')}catch(e){document.documentElement.setAttribute('data-theme','dark')}})()</script>
-  <link rel="preconnect" href="https://fonts.googleapis.com"/>
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
-  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600;9..40,700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet"/>
   <link rel="stylesheet" href="/admin/static/admin.css"/>
   <script src="/admin/static/htmx.min.js"></script>
   <script defer src="/admin/static/sf-shell.js"></script>
@@ -26,6 +23,7 @@
       <div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap">{{AUTH_NAV}}</div>
     </div>
     <main class="sf-main">
+      <div class="notice-slot">{{SUCCESS_BANNER}}{{NOTICE}}</div>
 
 <p class="eyebrow">Management</p>
 <div class="ops-section-indent">
@@ -34,7 +32,8 @@
   <form class="panel" method="post" action="/admin/directory" style="margin:1rem 0;display:grid;gap:.5rem;max-width:28rem">
     <label>Tenant id <input name="tenantId" class="mono" required/></label>
     <label>Extension <input name="extension" class="mono" required placeholder="1001"/></label>
-    <label>SIP password <input name="password" type="password"/></label>
+    <label>SIP password <input name="password" type="password" minlength="8" autocomplete="new-password" required/></label>
+    <p class="hint">At least 8 characters; it must not equal the extension.</p>
     <button class="btn btn-primary" type="submit">Add extension</button>
   </form>
   <div class="table-wrap" hx-get="/admin/partial/extension-rows" hx-trigger="load" hx-swap="innerHTML">Loading…</div>

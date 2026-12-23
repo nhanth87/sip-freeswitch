@@ -14,7 +14,13 @@ COPY epc-host/target/quarkus-app/ /work/
 
 EXPOSE 8099 3868 2123/udp 8805/udp
 
-HEALTHCHECK --interval=10s --timeout=5s --start-period=40s --retries=8 \
+# Budget widened turn 7 (2026-12-19): cold JVMs on this 4-core box exceed 40s+8x10s to
+# healthy under load, so compose --wait aborted runs whose nodes turned healthy seconds
+# later (P1-24). Startup patience only; the probe itself is unchanged.
+HEALTHCHECK --interval=10s --timeout=5s --start-period=180s --retries=20 \
   CMD curl -fsS http://127.0.0.1:8099/epc/status || exit 1
 
-ENTRYPOINT ["java", "-jar", "/work/quarkus-run.jar"]
+COPY jvm-aot.sh /usr/local/bin/jvm-aot.sh
+COPY epc-host/docker-entrypoint.sh /usr/local/bin/epc-host-entrypoint
+RUN chmod +x /usr/local/bin/epc-host-entrypoint
+ENTRYPOINT ["/usr/local/bin/epc-host-entrypoint"]

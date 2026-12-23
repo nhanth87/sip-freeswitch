@@ -31,7 +31,7 @@ class JdbcSecretStoreAmfTest {
 
     @Test
     void amfComesBackAsTwoOctetsAndTheVectorKeepsItsMac() {
-        JdbcSecretStore store = new JdbcSecretStore(fakeDb(), "000102030405060708090a0b0c0d0e0f");
+        JdbcSecretStore store = new JdbcSecretStore(fakeDb(), "112233445566778899aabbccddeeff00");
         store.put(IMSI, KI, OPC, HEX.parseHex("8000"));
 
         byte[] amf = store.amf(IMSI);

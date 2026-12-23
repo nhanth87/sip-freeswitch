@@ -13,34 +13,35 @@ class SessionKeysBulkTest {
 
     @ParameterizedTest
     @ValueSource(ints = {5, 9, 15})
-    void idFormatsImsiApnEbi(int ebi) {
-        SessionKeys k = new SessionKeys(IMSI, "internet", new BearerId(ebi));
-        assertEquals("001010000000001/internet/" + ebi, k.id());
+    void idFormatsImsiAndEbi(int ebi) {
+        SessionKeys k = new SessionKeys(IMSI, new BearerId(ebi));
+        assertEquals("001010000000001/" + ebi, k.id());
     }
 
     @Test
     void rejectsNullImsi() {
         assertThrows(NullPointerException.class,
-                () -> new SessionKeys(null, "internet", new BearerId(5)));
-    }
-
-    @Test
-    void rejectsNullApn() {
-        assertThrows(NullPointerException.class,
-                () -> new SessionKeys(IMSI, null, new BearerId(5)));
+                () -> new SessionKeys(null, new BearerId(5)));
     }
 
     @Test
     void rejectsNullBearer() {
         assertThrows(NullPointerException.class,
-                () -> new SessionKeys(IMSI, "internet", null));
+                () -> new SessionKeys(IMSI, null));
     }
 
     @Test
     void equalKeysShareId() {
-        SessionKeys a = new SessionKeys(IMSI, "internet", new BearerId(5));
-        SessionKeys b = new SessionKeys(new Imsi("001010000000001"), "internet", new BearerId(5));
+        SessionKeys a = new SessionKeys(IMSI, new BearerId(5));
+        SessionKeys b = new SessionKeys(new Imsi("001010000000001"), new BearerId(5));
         assertEquals(a.id(), b.id());
         assertEquals(a, b);
+    }
+
+    @Test
+    void differentEbiIsADifferentPdnConnection() {
+        SessionKeys a = new SessionKeys(IMSI, new BearerId(5));
+        SessionKeys b = new SessionKeys(IMSI, new BearerId(6));
+        org.junit.jupiter.api.Assertions.assertNotEquals(a.id(), b.id());
     }
 }

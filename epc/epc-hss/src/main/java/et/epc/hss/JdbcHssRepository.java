@@ -22,16 +22,21 @@ import javax.sql.DataSource;
  * Postgres HSS. SQN uses {@code UPDATE … RETURNING} so two AIR never share a vector.
  * Ki/OPc stay in {@link SecretStore} ({@code key_ref} only on this row).
  */
-public final class JdbcHssRepository implements HssRepository {
+public final class JdbcHssRepository implements HssRepository, HlrRepository {
 
     /** TS 33.102 Annex C: fresh SQN per vector (SEQ + 1, cyclic IND), atomic in Postgres. */
     static final String RESERVE_SQN = "UPDATE epc_subscriber SET sqn = " + et.epc.crypto.Sqn.nextSql("sqn")
             + ", updated_at = now() WHERE imsi = ? RETURNING sqn";
 
+    /** Suspend/resume flag on the durable subscriber row (parameterized, never concatenated). */
+    static final String SET_ENABLED =
+            "UPDATE epc_subscriber SET enabled = ?, updated_at = now() WHERE imsi = ?";
+
     static final String SELECT_FIELDS = """
             imsi, msisdn, enabled, mcc, mnc, default_apn, apns_csv,
             qos_qci, charging_char, sqn, serving_mme_host, purged, ims_scscf_uri,
-            impi, impu_csv, service_profile_json, ue_ambr_ul_bps, ue_ambr_dl_bps
+            impi, impu_csv, service_profile_json, ue_ambr_ul_bps, ue_ambr_dl_bps,
+            scscf_origin_host, scscf_origin_realm, impu_reg_state, scscf_uri
             """;
 
     static final String SAVE_IMS_IDENTITY = """
@@ -58,8 +63,9 @@ public final class JdbcHssRepository implements HssRepository {
               imsi, msisdn, enabled, mcc, mnc, default_apn, apns_csv,
               qos_qci, charging_char, sqn, serving_mme_host, purged,
               ims_scscf_uri, impi, impu_csv, service_profile_json,
-              ue_ambr_ul_bps, ue_ambr_dl_bps, key_ref)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+              ue_ambr_ul_bps, ue_ambr_dl_bps, key_ref,
+              scscf_origin_host, scscf_origin_realm, impu_reg_state, scscf_uri)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT (imsi) DO UPDATE SET
               msisdn = EXCLUDED.msisdn,
               enabled = EXCLUDED.enabled,
@@ -73,8 +79,30 @@ public final class JdbcHssRepository implements HssRepository {
               service_profile_json = EXCLUDED.service_profile_json,
               ue_ambr_ul_bps = EXCLUDED.ue_ambr_ul_bps,
               ue_ambr_dl_bps = EXCLUDED.ue_ambr_dl_bps,
+              scscf_origin_host = EXCLUDED.scscf_origin_host,
+              scscf_origin_realm = EXCLUDED.scscf_origin_realm,
+              impu_reg_state = EXCLUDED.impu_reg_state,
+              scscf_uri = EXCLUDED.scscf_uri,
               updated_at = now()
             """;
+
+    /** S-CSCF name + Origin-Host/Realm route from a Cx MAR (TS 29.228 §6.3.1 step 5, §8.1.1). */
+    static final String SET_SCSCF_ROUTE = """
+            UPDATE epc_subscriber
+               SET ims_scscf_uri = ?, scscf_origin_host = ?, scscf_origin_realm = ?, updated_at = now()
+             WHERE imsi = ?
+            """;
+
+    /** Stored S-CSCF name + route for RTR/PPR addressing (Destination-Host/Realm, RFC 6733 §6.1.3). */
+    static final String SELECT_SCSCF_ROUTE = """
+            SELECT COALESCE(ims_scscf_uri, scscf_uri) AS scscf_name,
+                   scscf_origin_host, scscf_origin_realm
+              FROM epc_subscriber WHERE imsi = ?
+            """;
+
+    /** TS 33.102 §6.3.5 step 5: SQN_HE := SQN_MS after a verified AUTS (assignment, not max). */
+    static final String RESET_SQN =
+            "UPDATE epc_subscriber SET sqn = ?, updated_at = now() WHERE imsi = ?";
 
     static final String SELECT_APN_PROFILES = """
             SELECT apn, pdn_type, qci, arp_priority, preemption_capability,
@@ -113,6 +141,54 @@ public final class JdbcHssRepository implements HssRepository {
             DELETE FROM epc_apn_profile WHERE imsi = ? AND apn = ?
             """;
 
+    /** HLR serving nodes per domain (TS 29.002 §8.1.2 / §8.1.7), separate from the S6a MME. */
+    static final String SELECT_HLR_LOCATION = """
+            SELECT vlr_number, msc_number, sgsn_number, sgsn_address
+              FROM epc_subscriber WHERE imsi = ?
+            """;
+
+    static final String SELECT_HLR_SUBSCRIPTION = """
+            SELECT bearer_services_csv, teleservices_csv, roaming_allowed
+              FROM epc_subscriber WHERE imsi = ?
+            """;
+
+    static final String SELECT_APN_MAP_DATA = """
+            SELECT apn, pdn_type, charging_characteristics, map_pdp_type_hex, map_qos_subscribed_hex
+              FROM epc_apn_profile WHERE imsi = ? ORDER BY apn
+            """;
+
+    static final String SET_VLR_LOCATION = """
+            UPDATE epc_subscriber
+               SET vlr_number = ?, msc_number = ?, purged = FALSE, updated_at = now()
+             WHERE imsi = ?
+            """;
+
+    static final String SET_SGSN_LOCATION = """
+            UPDATE epc_subscriber
+               SET sgsn_number = ?, sgsn_address = ?, purged = FALSE, updated_at = now()
+             WHERE imsi = ?
+            """;
+
+    static final String CLEAR_VLR_LOCATION = """
+            UPDATE epc_subscriber
+               SET vlr_number = NULL, msc_number = NULL, updated_at = now()
+             WHERE imsi = ?
+            """;
+
+    static final String CLEAR_SGSN_LOCATION = """
+            UPDATE epc_subscriber
+               SET sgsn_number = NULL, sgsn_address = NULL, updated_at = now()
+             WHERE imsi = ?
+            """;
+
+    static final String SET_APN_MAP_ENCODINGS = """
+            UPDATE epc_apn_profile
+               SET map_pdp_type_hex = COALESCE(?, map_pdp_type_hex),
+                   map_qos_subscribed_hex = COALESCE(?, map_qos_subscribed_hex),
+                   updated_at = now()
+             WHERE imsi = ? AND apn = ?
+            """;
+
     private final DataSource ds;
 
     public JdbcHssRepository(DataSource ds) {
@@ -143,6 +219,10 @@ public final class JdbcHssRepository implements HssRepository {
             ps.setLong(17, p.subscribedQos().ueAmbrUlBps());
             ps.setLong(18, p.subscribedQos().ueAmbrDlBps());
             ps.setString(19, rec.imsi().digits());
+            ps.setString(20, rec.scscfOriginHost());
+            ps.setString(21, rec.scscfOriginRealm());
+            ps.setString(22, rec.impuRegState());
+            ps.setString(23, rec.scscfUri());
             ps.executeUpdate();
         } catch (SQLException e) {
             throw new IllegalStateException("hss save", e);
@@ -211,9 +291,69 @@ public final class JdbcHssRepository implements HssRepository {
     }
 
     @Override
+    public void setEnabled(Imsi imsi, boolean enabled) {
+        try (Connection c = ds.getConnection(); PreparedStatement ps = c.prepareStatement(SET_ENABLED)) {
+            ps.setBoolean(1, enabled);
+            ps.setString(2, imsi.digits());
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new IllegalStateException("hss setEnabled", e);
+        }
+    }
+
+    @Override
     public void setImsScscf(Imsi imsi, String uri) {
         update("UPDATE epc_subscriber SET ims_scscf_uri = ?, updated_at = now() WHERE imsi = ?",
                 uri, imsi.digits());
+    }
+
+    @Override
+    public void setScscfRoute(Imsi imsi, ScscfRoute route) {
+        if (route == null) {
+            return;
+        }
+        try (Connection c = ds.getConnection(); PreparedStatement ps = c.prepareStatement(SET_SCSCF_ROUTE)) {
+            ps.setString(1, route.name());
+            ps.setString(2, route.originHost());
+            ps.setString(3, route.originRealm());
+            ps.setString(4, imsi.digits());
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new IllegalStateException("hss setScscfRoute", e);
+        }
+    }
+
+    @Override
+    public Optional<ScscfRoute> scscfRoute(Imsi imsi) {
+        try (Connection c = ds.getConnection();
+             PreparedStatement ps = c.prepareStatement(SELECT_SCSCF_ROUTE)) {
+            ps.setString(1, imsi.digits());
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return Optional.empty();
+                }
+                String name = rs.getString("scscf_name");
+                String host = rs.getString("scscf_origin_host");
+                String realm = rs.getString("scscf_origin_realm");
+                if (name == null && host == null) {
+                    return Optional.empty();
+                }
+                return Optional.of(new ScscfRoute(name, host, realm));
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("hss scscfRoute", e);
+        }
+    }
+
+    @Override
+    public void resetSqn(Imsi imsi, long sqn) {
+        try (Connection c = ds.getConnection(); PreparedStatement ps = c.prepareStatement(RESET_SQN)) {
+            ps.setLong(1, sqn);
+            ps.setString(2, imsi.digits());
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new IllegalStateException("hss resetSqn", e);
+        }
     }
 
     @Override
@@ -355,6 +495,120 @@ public final class JdbcHssRepository implements HssRepository {
         }
     }
 
+    // ------------------------------------------------------------------ HLR (MAP)
+
+    @Override
+    public Location location(Imsi imsi) {
+        Objects.requireNonNull(imsi, "imsi");
+        try (Connection c = ds.getConnection();
+             PreparedStatement ps = c.prepareStatement(SELECT_HLR_LOCATION)) {
+            ps.setString(1, imsi.digits());
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return Location.NONE;
+                }
+                return new Location(rs.getString("vlr_number"), rs.getString("msc_number"),
+                        rs.getString("sgsn_number"), rs.getString("sgsn_address"));
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("hss hlr location", e);
+        }
+    }
+
+    @Override
+    public Subscription subscription(Imsi imsi) {
+        Objects.requireNonNull(imsi, "imsi");
+        try (Connection c = ds.getConnection();
+             PreparedStatement ps = c.prepareStatement(SELECT_HLR_SUBSCRIPTION)) {
+            ps.setString(1, imsi.digits());
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return Subscription.DEFAULT;
+                }
+                return new Subscription(rs.getString("bearer_services_csv"),
+                        rs.getString("teleservices_csv"), rs.getBoolean("roaming_allowed"));
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("hss hlr subscription", e);
+        }
+    }
+
+    @Override
+    public List<ApnMapData> apnMapData(Imsi imsi) {
+        Objects.requireNonNull(imsi, "imsi");
+        try (Connection c = ds.getConnection();
+             PreparedStatement ps = c.prepareStatement(SELECT_APN_MAP_DATA)) {
+            ps.setString(1, imsi.digits());
+            try (ResultSet rs = ps.executeQuery()) {
+                List<ApnMapData> out = new ArrayList<>();
+                while (rs.next()) {
+                    out.add(new ApnMapData(rs.getString("apn"), rs.getString("pdn_type"),
+                            rs.getInt("charging_characteristics"), rs.getString("map_pdp_type_hex"),
+                            rs.getString("map_qos_subscribed_hex")));
+                }
+                return out;
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("hss apn map data", e);
+        }
+    }
+
+    @Override
+    public void setVlrLocation(Imsi imsi, String vlrNumber, String mscNumber) {
+        update3(SET_VLR_LOCATION, vlrNumber, mscNumber, imsi.digits());
+    }
+
+    @Override
+    public void setSgsnLocation(Imsi imsi, String sgsnNumber, String sgsnAddress) {
+        update3(SET_SGSN_LOCATION, sgsnNumber, sgsnAddress, imsi.digits());
+    }
+
+    @Override
+    public void clearVlrLocation(Imsi imsi) {
+        update(CLEAR_VLR_LOCATION, imsi.digits());
+    }
+
+    @Override
+    public void clearSgsnLocation(Imsi imsi) {
+        update(CLEAR_SGSN_LOCATION, imsi.digits());
+    }
+
+    @Override
+    public void setApnMapEncodings(Imsi imsi, String apn, String pdpTypeHex, String qosSubscribedHex) {
+        Objects.requireNonNull(imsi, "imsi");
+        Objects.requireNonNull(apn, "apn");
+        try (Connection c = ds.getConnection();
+             PreparedStatement ps = c.prepareStatement(SET_APN_MAP_ENCODINGS)) {
+            ps.setString(1, pdpTypeHex);
+            ps.setString(2, qosSubscribedHex);
+            ps.setString(3, imsi.digits());
+            ps.setString(4, apn);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new IllegalStateException("hss setApnMapEncodings", e);
+        }
+    }
+
+    private void update(String sql, String imsi) {
+        try (Connection c = ds.getConnection(); PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setString(1, imsi);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new IllegalStateException("hss update", e);
+        }
+    }
+
+    private void update3(String sql, String first, String second, String imsi) {
+        try (Connection c = ds.getConnection(); PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setString(1, first);
+            ps.setString(2, second);
+            ps.setString(3, imsi);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new IllegalStateException("hss update", e);
+        }
+    }
+
     /**
      * Overlay relational APN configuration profile rows ({@code epc_apn_profile}) onto
      * the subscriber record. No rows for this IMSI keeps the legacy {@code apns_csv}
@@ -447,6 +701,10 @@ public final class JdbcHssRepository implements HssRepository {
         out.setImpi(rec.impi());
         out.setImpus(rec.impus());
         out.setServiceProfileJson(rec.serviceProfileJson());
+        out.setImpuRegState(rec.impuRegState());
+        out.setScscfUri(rec.scscfUri());
+        out.setScscfOriginHost(rec.scscfOriginHost());
+        out.setScscfOriginRealm(rec.scscfOriginRealm());
         return out;
     }
 
@@ -472,6 +730,10 @@ public final class JdbcHssRepository implements HssRepository {
         rec.setImpi(rs.getString("impi"));
         rec.setImpus(parseCsvList(rs.getString("impu_csv")));
         rec.setServiceProfileJson(rs.getString("service_profile_json"));
+        rec.setScscfOriginHost(rs.getString("scscf_origin_host"));
+        rec.setScscfOriginRealm(rs.getString("scscf_origin_realm"));
+        rec.setImpuRegState(rs.getString("impu_reg_state"));
+        rec.setScscfUri(rs.getString("scscf_uri"));
         return rec;
     }
 

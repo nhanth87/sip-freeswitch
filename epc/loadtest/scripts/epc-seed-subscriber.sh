@@ -9,14 +9,14 @@
 #     et.epc.hss.JdbcSecretStore + et.epc.crypto.AesEcb
 #   - epc_apn_profile carries the relational APN configuration profile
 #     (TS 23.008 §2.3; Flyway V6) — identity/QoS only, never secrets
-#   - KEK default = epc-host default epc.hss.secret.kek-hex (EPC_KEK_HEX unset)
+#   - KEK_HEX is required (the HSS/AuC KEK; no default in the tree, W15)
 #
 # Default credentials are the 3GPP TS 35.208 test-set vectors (lab only):
 #   Ki=465B5CE8B199B49FAA5F0A2EE238A6BC  OPc=CD63CB71954A9F4E48A5994E37A02BAF
 #   AMF=8000 (padded to 16 bytes; Milenage uses the first two)
 #
 # Usage:
-#   ./epc/loadtest/scripts/epc-seed-subscriber.sh            # defaults below
+#   KEK_HEX=. ./epc/loadtest/scripts/epc-seed-subscriber.sh   # KEK_HEX required
 #   IMSI=... MSISDN=... APN=... KI=... OPC=... KEK_HEX=... ./...epc-seed-subscriber.sh
 set -euo pipefail
 
@@ -38,7 +38,8 @@ APN_AMBR_DL="${APN_AMBR_DL:-$UE_AMBR_DL}"
 KI="${KI:-465B5CE8B199B49FAA5F0A2EE238A6BC}"
 OPC="${OPC:-CD63CB71954A9F4E48A5994E37A02BAF}"
 AMF16="${AMF16:-80000000000000000000000000000000}"
-KEK_HEX="${KEK_HEX:-000102030405060708090a0b0c0d0e0f}"
+# KEK that wraps Ki/OPc at rest: no default (the HSS refuses a missing/public one).
+KEK_HEX="${KEK_HEX:?set KEK_HEX to the HSS/AuC KEK (32 hex chars)}"
 
 fail() { echo "SEED-FAIL: $*" >&2; exit 1; }
 

@@ -142,9 +142,9 @@ class SbbRecoveryManagerLocalTest {
     @Test
     void failoverSpawnRebindsEslToCheckpointHomeFs() {
         FsPairRegistry.EslTarget fs1 =
-                new FsPairRegistry.EslTarget("fs-1", "127.0.0.1", 8021, "ClueCon", 0);
+                new FsPairRegistry.EslTarget("fs-1", "127.0.0.1", 8021, "test-esl-pass", 0);
         FsPairRegistry.EslTarget fs2 =
-                new FsPairRegistry.EslTarget("fs-2", "10.0.0.22", 8021, "ClueCon", 0);
+                new FsPairRegistry.EslTarget("fs-2", "10.0.0.22", 8021, "test-esl-pass", 0);
         FsPairRegistry pairs = new FsPairRegistry().memoryOnly("elisa-1", List.of(fs1), fs2);
         FreeSwitchRaBridge bridge = new FreeSwitchRaBridge();
         bridge.setActiveFsNodeId("fs-1");
@@ -167,9 +167,9 @@ class SbbRecoveryManagerLocalTest {
     @Test
     void failoverSpawnHomeFsDownDoesNotFakeLive() {
         FsPairRegistry.EslTarget fs1 =
-                new FsPairRegistry.EslTarget("fs-1", "127.0.0.1", 8021, "ClueCon", 0);
+                new FsPairRegistry.EslTarget("fs-1", "127.0.0.1", 8021, "test-esl-pass", 0);
         FsPairRegistry.EslTarget fs2 =
-                new FsPairRegistry.EslTarget("fs-2", "10.0.0.22", 8021, "ClueCon", 0);
+                new FsPairRegistry.EslTarget("fs-2", "10.0.0.22", 8021, "test-esl-pass", 0);
         FsPairRegistry pairs = new FsPairRegistry().memoryOnly("elisa-1", List.of(fs1), fs2);
         FreeSwitchRaBridge bridge = new FreeSwitchRaBridge();
         bridge.setActiveFsNodeId("fs-1");

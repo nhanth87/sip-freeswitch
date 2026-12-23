@@ -48,15 +48,32 @@ secret() {  # namespace name key=value… — create once, never overwrite (keep
 
 rnd() { openssl rand -hex 16; }
 
+# Add one key to an existing secret without touching the others (an old elisa-lab
+# secret predates the esl-password key; the FS render refuses to start without it).
+ensure_secret_key() {  # namespace name key=value
+  local ns=$1 name=$2 kv=$3 k=${3%%=*} v=${3#*=}
+  if [ -n "$(kubectl -n "$ns" get secret "$name" -o jsonpath="{.data.$k}" 2>/dev/null)" ]; then
+    return 0
+  fi
+  kubectl -n "$ns" patch secret "$name" --type merge \
+    -p "{\"stringData\":{\"$k\":\"$v\"}}" >/dev/null
+  echo "secret $ns/$name key $k added"
+}
+
 fs_configmap() {
   local d tmp
   d=freeswitch/conf
   tmp=$(mktemp -d)
-  cp "$d/autoload_configs/event_socket.conf.xml" "$d/autoload_configs/acl.conf.xml" "$d/sip_profiles/disabled.xml" "$tmp/"
+  # W15: the ESL password is rendered from the environment at pod start (fs-render.sh
+  # below) — no password lives in the repo. In the pod the S-CSCF reaches FS on
+  # loopback, so the loopback-only template is the one rendered.
+  cp "$d/autoload_configs/event_socket.mvn.conf.xml" "$tmp/event_socket.conf.xml"
+  cp "$d/autoload_configs/acl.conf.xml" "$d/sip_profiles/disabled.xml" freeswitch/docker/fs-render.sh "$tmp/"
   # The S-CSCF owns :5060 in the pod; FreeSWITCH trunks on :5080 and fetches XML from its own S-CSCF.
   sed 's#name="sip-port" value="5060"#name="sip-port" value="5080"#' "$d/sip_profiles/external.xml" > "$tmp/external.xml"
   sed 's#http://scscf:8088/fs/xml#http://127.0.0.1:8088/fs/xml#' "$d/autoload_configs/xml_curl.scscf.conf.xml" > "$tmp/xml_curl.conf.xml"
   grep -q 'value="5080"' "$tmp/external.xml" && grep -q '127.0.0.1:8088' "$tmp/xml_curl.conf.xml"
+  grep -q '@ESL_PASSWORD@' "$tmp/event_socket.conf.xml"
   kubectl -n "$IMS_NS" create configmap freeswitch-conf --from-file="$tmp" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
   rm -rf "$tmp"
 }
@@ -65,12 +82,16 @@ up() {
   kubectl create namespace "$EPC_NS" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
   kubectl create namespace "$IMS_NS" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
   secret "$EPC_NS" epc-db "password=$(rnd)"
-  # ESL password must equal the one in freeswitch/conf/autoload_configs/event_socket.conf.xml.
-  local esl
-  esl=$(sed -n 's/.*name="password" value="\([^"]*\)".*/\1/p' freeswitch/conf/autoload_configs/event_socket.conf.xml)
+  # W15: HSS/AuC KEK for Ki/OPc at rest — generated into the cluster only, never in git.
+  secret "$EPC_NS" epc-kek "kek-hex=$(rnd)"
+  # W15: the ESL password is generated here, never in git; fs_configmap renders it
+  # from this secret at pod start (freeswitch/docker/fs-render.sh).
   secret "$IMS_NS" elisa-db "password=$(rnd)"
   secret "$IMS_NS" elisa-lab "admin-api-key=$(rnd)" "admin-hmac-secret=$(rnd)" "admin-bootstrap-password=$(rnd)" \
-    "esl-password=$esl" "turn-username=elisa" "turn-password=$(rnd)"
+    "esl-password=$(rnd)" "turn-username=elisa" "turn-password=$(rnd)"
+  # A cluster from before W15 already has elisa-lab (secret() keeps it): add the new
+  # keys the FS render and the admin console now require instead of failing at pod start.
+  ensure_secret_key "$IMS_NS" elisa-lab "esl-password=$(rnd)"
   fs_configmap
   helm upgrade --install epc "$CHARTS/epc" -n "$EPC_NS" --wait --timeout 10m
   helm upgrade --install elisa-ims "$CHARTS/elisa-ims" -n "$IMS_NS" --wait --timeout 10m
@@ -150,14 +171,17 @@ ims_call() {
   ophex=$(printf %s "$op" | xxd -p)
   opc=$(python3 -I -c 'import sys;a=bytes.fromhex(sys.argv[1]);b=bytes.fromhex(sys.argv[2]);print(bytes(x^y for x,y in zip(a,b)).hex())' \
         "$(printf %s "$op" | openssl enc -aes-128-ecb -K "$khex" -nopad | xxd -p)" "$ophex")
-  local jar
-  jar=$(mktemp)
-  curl -s -o /dev/null -c "$jar" --data-urlencode username=admin --data-urlencode password=admin "http://$ip:8080/admin/login"
-  curl -s -o /dev/null -w "lab-pair=%{http_code}\n" -b "$jar" -X POST "http://$ip:8080/admin/subscribers/lab-pair"
-  curl -s -o /dev/null -w "akasipp=%{http_code}\n" -b "$jar" --data-urlencode sipUser=akasipp \
+  # W15: no admin/admin login. The console API key of the cluster secret is the
+  # operator path (the bootstrap password may only set a new password on first login).
+  local apikey
+  apikey=$(kubectl -n "$IMS_NS" get secret elisa-lab -o jsonpath='{.data.admin-api-key}' | base64 -d)
+  [ -n "$apikey" ] || { echo "no admin-api-key in secret elisa-lab/$IMS_NS" >&2; return 1; }
+  curl -s -o /dev/null -w "lab-pair=%{http_code}\n" -H "X-SF-Admin-Key: $apikey" \
+    -X POST "http://$ip:8080/admin/subscribers/lab-pair"
+  curl -s -o /dev/null -w "akasipp=%{http_code}\n" -H "X-SF-Admin-Key: $apikey" \
+    --data-urlencode sipUser=akasipp \
     --data-urlencode "displayName=AKA SIPp" --data-urlencode "ki=$khex" --data-urlencode "opc=$opc" \
     --data-urlencode amf=3830 "http://$ip:8080/admin/subscribers"
-  rm -f "$jar"
   capture_start ims-call "udp port 5060 or tcp port 5060 or udp port 5080 or tcp port 3868"
   sipp -sf loadtest/sipp/uac_register_aka.xml -inf loadtest/sipp/users-aka.csv "$ip:5060" -p 16130 -m 1 \
     -timeout 30s -nostdin 2>&1 | grep -E "Successful call|Failed call"

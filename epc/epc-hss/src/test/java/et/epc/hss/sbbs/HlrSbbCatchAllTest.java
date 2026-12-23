@@ -31,7 +31,8 @@ class HlrSbbCatchAllTest {
                 et.epc.crypto.Bytes.parseHex("465b5ce8b199b49faa5f0a2ee238a6bc"),
                 et.epc.crypto.Bytes.parseHex("cd63cb71954a9f4e48a5994e37a02baf"),
                 et.epc.crypto.Bytes.parseHex("8000"));
-        HlrSbb sbb = new HlrSbb(new HlrAuthService(repo, secrets));
+        HlrSbb sbb = new HlrSbb(new HlrAuthService(repo, secrets),
+                new et.epc.hss.HlrLocationService(repo, new HeapHssRepository(), ""));
         Field f = HlrSbb.class.getDeclaredField("ss7Ra");
         f.setAccessible(true);
         f.set(sbb, (RaCommandPort) sent::add);

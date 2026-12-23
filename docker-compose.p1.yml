@@ -1,0 +1,334 @@
+# Elisa MVNO core, Production P1 stack: every core node is ours, every hop is on the wire.
+# Run it with tools/p1-e2e.sh (docs/agents/p1-e2e.md); deploy/p1/.env holds generated secrets.
+#
+#   srsue ~ZMQ~ srsenb --S1AP--> mme --S6a--> epc-hss <--Cx-- icscf / scscf
+#                  |              \--S11--> epc-sgwc --S5-C--> epc-pgwc --Gx--> epc-pcrf
+#                  |                          | Sxa              | Sxb
+#                  \------S1-U-----------> sgwu ------S5-U----> pgwu --SGi--> pcscf, freeswitch, sgi-server
+#   SIP:  UE -(GTP-U)-> pcscf --> icscf --> scscf --> freeswitch;  RTP: UE -(GTP-U)-> freeswitch
+#
+# External clients only: mme (open5gs), srsenb + srsue (srsRAN). SIPp runs in the srsue network namespace.
+# The UE pool is routed, not NATed: the `route-*` sidecars point 10.64.0.0/16 at the PGW-U, as an SGi router would.
+name: elisa-p1
+
+x-java: &java
+  JAVA_TOOL_OPTIONS: "-Djava.net.preferIPv4Stack=true -Xms64m -Xmx384m -XX:+UseSerialGC -Dlog4j2.configurationFile=/etc/p1/log4j2.xml"
+  JVM_AOT_DIR: /aot  # survives "down": a node starts with the classes and profiles of its previous run
+  JVM_JFR_DIR: ${P1_JFR_DIR:-}  # diagnostic, off unless set (e.g. /aot/jfr-<ts>): JFR of each JVM, see jvm-aot.sh
+
+x-log4j2: &log4j2 ./deploy/volte/log4j2.xml:/etc/p1/log4j2.xml:ro
+
+x-epc-db: &epc-db
+  EPC_JDBC_URL: jdbc:postgresql://172.28.10.3:5432/epc
+  EPC_DB_USERNAME: epc
+  EPC_DB_PASSWORD: ${P1_EPC_DB_PASSWORD:?run tools/p1-e2e.sh}
+  EPC_KEK_HEX: ${P1_EPC_KEK_HEX:?run tools/p1-e2e.sh}
+  EPC_ADMIN_API_KEY: ${P1_EPC_ADMIN_API_KEY:?run tools/p1-e2e.sh}
+
+x-epc: &epc
+  image: elisa-p1/epc-host
+  build: {context: ./epc, dockerfile: epc-host/Dockerfile}
+  volumes: [*log4j2, "aot:/aot"]
+  stop_grace_period: 90s  # the first run with a new image writes its AOT cache when it stops
+  depends_on: {postgres-epc: {condition: service_healthy}}
+  # Healthcheck from the Dockerfile (curl /epc/status, HTTP level). The CEA-gated
+  # "ready":true check of w30 was taken back (P1-46): isPeerReady() stayed false
+  # 14 min while the peers were TCP-connected and DWR/DWA flowed (171210 pcap).
+
+x-epc-up: &epc-up
+  image: elisa-p1/epc-up
+  build: {context: ./epc, dockerfile: upd/Dockerfile}
+  volumes: [*log4j2, "aot:/aot"]
+  stop_grace_period: 90s  # the first run with a new image writes its AOT cache when it stops
+  cap_add: [NET_ADMIN]
+  devices: ["/dev/net/tun:/dev/net/tun"]
+  sysctls: {net.ipv4.ip_forward: 1}
+  depends_on: {postgres-epc: {condition: service_healthy}}
+
+x-elisa-env: &elisa-env
+  SF_JDBC_URL: jdbc:postgresql://172.28.10.2:5432/elisa
+  SF_DB_USER: elisa
+  SF_DB_PASSWORD: ${P1_ELISA_DB_PASSWORD:?run tools/p1-e2e.sh}
+  SF_DB_POOL_MAX: "16"
+  SF_DB_POOL_MIN: "2"
+  SF_HTML_DIR: /html
+  SF_FS_CONF_DIR: /fs-conf
+  SF_ADMIN_API_KEY: ${P1_ADMIN_API_KEY:?run tools/p1-e2e.sh}
+  SF_ADMIN_SESSION_HMAC_SECRET: ${P1_ADMIN_HMAC_SECRET:?run tools/p1-e2e.sh}
+  SF_ADMIN_BOOTSTRAP_PASSWORD: ${P1_ADMIN_PASSWORD:?run tools/p1-e2e.sh}
+  SF_IMS_SECRET_KEK_HEX: ${P1_IMS_KEK_HEX:?run tools/p1-e2e.sh}
+  SF_IMS_REALM: ims.lab
+  SF_IMS_PCSCF_URI: sip:172.28.10.20:5060
+  SF_IMS_ICSCF_URI: sip:172.28.10.21:5060
+  SF_IMS_SCSCF_URI: sip:172.28.10.22:5060
+  SF_IMS_BGCF_URI: sip:unused-bgcf.lab:5060
+  # One HSS: epc-hss over Cx. No HSS-lite, no fallback.
+  SF_IMS_HSS: "false"
+  SF_IMS_HSS_MODE: remote
+  SF_IMS_CX_ENABLED: "true"
+  SF_IMS_CX_PEER_HOST: 172.28.10.10
+  SF_IMS_CX_PEER_PORT: "0"
+  SF_IMS_CX_PEER_ROLE: server
+  SF_IMS_CX_DEST_HOST: epc-hss-1.epc.lab
+  SF_IMS_CX_DEST_REALM: epc.lab
+  SF_IMS_CX_REALM: ims.lab
+  # I-CSCF trust domain (TS 24.229 §5.3.1.2/§5.3.2.1A; TS 33.210 peer identification is not
+  # implemented, this configured list is the stand-in): in this lab the CSCF peers arrive
+  # from their 172.28.10.x addresses, not from ims.lab hostnames, so both must be listed.
+  SF_IMS_TRUSTED_PEERS: "ims.lab,172.28.10.0/24"
+  # Gm IPsec sec-agree (w40b): the gm-ipsecd daemon is not provisioned in this lab stack and
+  # the SIP RA delivers no CK/IK to the P-CSCF, so `required` (the product default) would
+  # refuse every REGISTER. Off keeps the pre-Gm REGISTER path for the stack proof; the
+  # sec-agree/SA code is proven by its unit and socket suites (w40b REPORT).
+  SF_IMS_GM_SECURITY: "off"
+  # RTP rides the GTP-U bearer straight to FreeSWITCH; there is no TURN leg in this stack.
+  SF_MEDIA_RTP_REDIRECT: "false"
+  SF_MEDIA_REQUIRE_TURN: "false"
+  SF_MEDIA_ICE_REQUIRED: "false"
+  SIP_RA_ICE_ENABLED: "false"
+  SF_CLUSTER_ISPN_MODE: LOCAL
+
+x-elisa: &elisa
+  image: elisa-p1/elisa
+  build: ./elisa
+  volumes: ["./app/html:/html:ro", "./freeswitch/conf:/fs-conf", *log4j2, "aot:/aot"]
+  stop_grace_period: 90s
+  depends_on: {postgres: {condition: service_healthy}}
+  # Healthcheck from the Dockerfile (curl /q/health, liveness). The CEA-gated
+  # /q/health/ready check of w30 was taken back for the same reason (P1-46).
+
+x-route: &route
+  image: nicolaka/netshoot:latest
+  cap_add: [NET_ADMIN]
+  command: ["sh", "-c", "while :; do ip route replace 10.64.0.0/16 via 172.28.10.16; sleep 5; done"]
+
+services:
+  postgres:
+    image: postgres:16
+    environment: {POSTGRES_DB: elisa, POSTGRES_USER: elisa, POSTGRES_PASSWORD: "${P1_ELISA_DB_PASSWORD:?run tools/p1-e2e.sh}"}
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U elisa -d elisa"], interval: 3s, timeout: 3s, retries: 30}
+    networks: {p1: {ipv4_address: 172.28.10.2}}
+
+  postgres-epc:
+    image: postgres:16
+    environment: {POSTGRES_DB: epc, POSTGRES_USER: epc, POSTGRES_PASSWORD: "${P1_EPC_DB_PASSWORD:?run tools/p1-e2e.sh}"}
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U epc -d epc"], interval: 3s, timeout: 3s, retries: 30}
+    networks: {p1: {ipv4_address: 172.28.10.3}}
+
+  epc-hss:
+    <<: *epc
+    env_file: [./deploy/epc/roles/hss.env]
+    environment:
+      <<: [*java, *epc-db]
+      JVM_AOT_NAME: epc-hss
+      EPC_LOCAL_ADDRESS: 172.28.10.10
+      EPC_HSS_SCSCF_URI: sip:172.28.10.22:5060
+      EPC_HSS_MME_ALLOWLIST_ENABLED: "true"
+      EPC_HSS_MME_ALLOWLIST: mme.epc.lab
+      EPC_DIAMETER_PEERS: "172.28.10.40:3868:client:mme.epc.lab:epc.lab:s6a;172.28.10.21:3868:client:icscf.ims.lab:ims.lab:cx;172.28.10.22:3868:client:scscf.ims.lab:ims.lab:cx"
+    networks: {p1: {ipv4_address: 172.28.10.10}}
+
+  epc-pcrf:
+    <<: *epc
+    env_file: [./deploy/epc/roles/pcrf.env]
+    environment:
+      <<: [*java, *epc-db]
+      JVM_AOT_NAME: epc-pcrf
+      EPC_LOCAL_ADDRESS: 172.28.10.12
+      EPC_DIAMETER_PEERS: "172.28.10.13:3868:client:epc-pgwc-1.epc.lab:epc.lab:gx"
+    networks: {p1: {ipv4_address: 172.28.10.12}}
+
+  epc-sgwc:
+    <<: *epc
+    env_file: [./deploy/epc/roles/sgwc.env]
+    environment:
+      <<: [*java, *epc-db]
+      JVM_AOT_NAME: epc-sgwc
+      EPC_LOCAL_ADDRESS: 172.28.10.14
+      EPC_CLUSTER_ISPN_MODE: LOCAL
+      EPC_GTP_PEER_HOST: 172.28.10.40
+      EPC_S5C_WIRE: "true"
+      EPC_S5C_PGWC_PEER_HOST: 172.28.10.13
+      EPC_PFCP_PEER_HOST: 172.28.10.15
+      EPC_SGWU_PEER_HOST: 172.28.10.15
+      EPC_SGWU_USER_ADDRESS: 172.28.10.15
+    networks: {p1: {ipv4_address: 172.28.10.14}}
+
+  epc-pgwc:
+    <<: *epc
+    env_file: [./deploy/epc/roles/pgwc.env]
+    environment:
+      <<: [*java, *epc-db]
+      JVM_AOT_NAME: epc-pgwc
+      EPC_LOCAL_ADDRESS: 172.28.10.13
+      EPC_CLUSTER_ISPN_MODE: LOCAL
+      EPC_GTP_PEER_HOST: 172.28.10.14
+      EPC_S5C_WIRE: "true"
+      EPC_S5C_PGWC_PEER_HOST: 172.28.10.14
+      EPC_PFCP_PEER_HOST: 172.28.10.16
+      EPC_PGWU_PEER_HOST: 172.28.10.16
+      EPC_PGWU_USER_ADDRESS: 172.28.10.16
+      EPC_PDN_POOL_IPV4: 10.64.0.0/16
+      EPC_PCO_PCSCF_IPV4: 172.28.10.20
+      EPC_PCRF_WIRE_MODE: wire
+      EPC_PCRF_PEER_HOST: epc-pcrf-1.epc.lab
+      EPC_PCRF_DEST_REALM: epc.lab
+      EPC_DIAMETER_ORIGIN_HOST: epc-pgwc-1.epc.lab
+      EPC_DIAMETER_PEERS: "172.28.10.12:0:server:epc-pcrf-1.epc.lab:epc.lab:gx"
+    networks: {p1: {ipv4_address: 172.28.10.13}}
+
+  sgwu:
+    <<: *epc-up
+    env_file: [./deploy/epc/roles/up-linux.env]
+    environment:
+      <<: [*java, *epc-db]
+      JVM_AOT_NAME: sgwu
+      EPC_CLUSTER_NODE_ID: epc-sgwu-1
+      EPC_LOCAL_ADDRESS: 172.28.10.15
+      EPC_PFCP_PEER_HOST: 172.28.10.14
+      EPC_UPD_GTPU_ADDR: 172.28.10.15
+      EPC_UPD_TUN: ""
+      EPC_UP_URR_POLL_MS: "5000"
+    networks: {p1: {ipv4_address: 172.28.10.15}}
+
+  pgwu:
+    <<: *epc-up
+    env_file: [./deploy/epc/roles/up-linux.env]
+    environment:
+      <<: [*java, *epc-db]
+      JVM_AOT_NAME: pgwu
+      EPC_CLUSTER_NODE_ID: epc-pgwu-1
+      EPC_LOCAL_ADDRESS: 172.28.10.16
+      EPC_PFCP_PEER_HOST: 172.28.10.13
+      EPC_UPD_GTPU_ADDR: 172.28.10.16
+      EPC_UPD_TUN: sgi0
+      EPC_UPD_UE_POOL: 10.64.0.0/16
+      EPC_UPD_NAT: "0"
+      EPC_UP_URR_POLL_MS: "5000"
+    networks: {p1: {ipv4_address: 172.28.10.16}}
+
+  pcscf:
+    <<: *elisa
+    env_file: [./deploy/elisa/roles/pcscf.env]
+    environment:
+      <<: [*java, *elisa-env]
+      JVM_AOT_NAME: pcscf
+      SF_CLUSTER_NODE_ID: elisa-pcscf-1
+      SF_IMS_ISC_AS: sip:unused-isc.lab:5060
+    networks: {p1: {ipv4_address: 172.28.10.20}}
+
+  icscf:
+    <<: *elisa
+    env_file: [./deploy/elisa/roles/icscf.env]
+    environment:
+      <<: [*java, *elisa-env]
+      JVM_AOT_NAME: icscf
+      SF_CLUSTER_NODE_ID: elisa-icscf-1
+      SF_IMS_CX_ORIGIN: icscf.ims.lab
+      SF_IMS_ISC_AS: sip:unused-isc.lab:5060
+    networks: {p1: {ipv4_address: 172.28.10.21}}
+
+  scscf:
+    <<: *elisa
+    env_file: [./deploy/elisa/roles/scscf.env]
+    environment:
+      <<: [*java, *elisa-env]
+      JVM_AOT_NAME: scscf
+      SF_CLUSTER_NODE_ID: elisa-scscf-1
+      SF_IMS_CX_ORIGIN: scscf.ims.lab
+      SF_ESL_HOST: 172.28.10.25
+      SF_ESL_PASSWORD: ${P1_ESL_PASSWORD:?run tools/p1-e2e.sh}
+      SF_TRUNK_FREESWITCH_URI: sip:1000@172.28.10.25:5060
+      SF_IMS_ISC_AS: sip:1000@172.28.10.25:5060
+    ports: ["127.0.0.1:18088:8088"]
+    # ims.lab must resolve in FreeSWITCH's sofia resolver (SRV/A via Docker DNS, not
+    # /etc/hosts): the core bridges the B leg to the saved Request-URI sip:bob@ims.lab.
+    networks: {p1: {ipv4_address: 172.28.10.22, aliases: ["ims.lab"]}}
+
+  fs-esl-render:
+    image: safarov/freeswitch:latest
+    entrypoint: ["/bin/sh", "/fs-boot/fs-render.sh"]
+    command: []
+    environment:
+      SF_ESL_PASSWORD: ${P1_ESL_PASSWORD:?run tools/p1-e2e.sh}
+    volumes:
+      - ./freeswitch/docker/fs-render.sh:/fs-boot/fs-render.sh:ro
+      - ./freeswitch/conf/autoload_configs/event_socket.conf.xml:/fs-overlays/event_socket.conf.xml:ro
+      - ./freeswitch/conf/autoload_configs/acl.conf.xml:/fs-overlays/acl.conf.xml:ro
+      - ./freeswitch/conf/autoload_configs/modules.conf.xml:/fs-overlays/modules.conf.xml:ro
+      - ./freeswitch/conf/autoload_configs/switch.conf.xml:/fs-overlays/switch.conf.xml:ro
+      - ./freeswitch/conf/autoload_configs/xml_curl.scscf.conf.xml:/fs-overlays/xml_curl.conf.xml:ro
+      - fs-esl-conf:/fs-out
+
+  freeswitch:
+    image: safarov/freeswitch:latest
+    # For the fs_cli healthcheck only (explicit -H/-P/-p flags; the rendered
+    # .fs_cli_conf alone made fs_cli connect to an empty host — see fs-render.sh).
+    environment:
+      SF_ESL_PASSWORD: ${P1_ESL_PASSWORD:?run tools/p1-e2e.sh}
+    depends_on:
+      fs-esl-render:
+        condition: service_completed_successfully
+    volumes:
+      - fs-esl-conf:/etc/freeswitch/autoload_configs:ro
+      - fs-esl-conf:/root
+      - ./freeswitch/conf/sip_profiles/disabled.xml:/etc/freeswitch/sip_profiles/internal.xml:ro
+      - ./freeswitch/conf/sip_profiles/disabled.xml:/etc/freeswitch/sip_profiles/internal-ipv6.xml:ro
+      - ./freeswitch/conf/sip_profiles/disabled.xml:/etc/freeswitch/sip_profiles/external-ipv6.xml:ro
+      # No STUN server on the internet: the profile binds the node's own address.
+      - ./deploy/p1/freeswitch-external.xml:/etc/freeswitch/sip_profiles/external.xml:ro
+    healthcheck: {test: ["CMD-SHELL", "fs_cli -H 127.0.0.1 -P 8021 -p \"$$SF_ESL_PASSWORD\" -x 'sofia status' | grep -q 'external.*RUNNING'"], interval: 5s, timeout: 5s, retries: 90, start_period: 10s}
+    # The core bridges the B leg to the saved Request-URI (sip:bob@ims.lab); without this
+    # name FreeSWITCH cannot resolve the target and the originate fails before any INVITE.
+    extra_hosts: ["ims.lab:172.28.10.22"]
+    networks: {p1: {ipv4_address: 172.28.10.25}}
+
+  sgi-server:
+    image: nicolaka/netshoot:latest
+    cap_add: [NET_ADMIN]
+    command: ["sh", "-c", "ip route replace 10.64.0.0/16 via 172.28.10.16; mkdir -p /srv && head -c 2000000 /dev/urandom > /srv/blob && cd /srv && exec python3 -m http.server 80"]
+    healthcheck: {test: ["CMD-SHELL", "curl -fsS -o /dev/null http://127.0.0.1/blob"], interval: 3s, timeout: 3s, retries: 10}
+    networks: {p1: {ipv4_address: 172.28.10.50}}
+
+  route-pcscf: {<<: *route, network_mode: "service:pcscf", depends_on: {pcscf: {condition: service_started, restart: true}}}
+  route-freeswitch: {<<: *route, network_mode: "service:freeswitch", depends_on: {freeswitch: {condition: service_started, restart: true}}}
+
+  # ---- external clients -------------------------------------------------------------------------
+  mme:
+    image: local/open5gs-mme:epc
+    command: ["open5gs-mmed", "-c", "/etc/open5gs/mme.yaml"]
+    # freeDiameter resolves its peer while parsing the configuration and exits when the name is unknown.
+    extra_hosts: ["epc-hss:172.28.10.10"]
+    volumes:
+      - ./deploy/p1/mme.yaml:/etc/open5gs/mme.yaml:ro
+      - ./epc/loadtest/open5gs/config/mme.conf:/etc/freeDiameter/mme.conf:ro
+      - ./epc/loadtest/open5gs/config/tls:/etc/open5gs/tls-lab:ro
+    healthcheck: {test: ["CMD-SHELL", "pgrep open5gs-mmed && ss -an | grep -q ':36412'"], interval: 3s, timeout: 3s, retries: 20}
+    networks: {p1: {ipv4_address: 172.28.10.40}}
+
+  srsenb:
+    profiles: ["ran"]
+    image: docker_srslte
+    privileged: true
+    volumes: ["./epc/loadtest/ran:/mnt/srslte", "${P1_OUT:-./loadtest/pcaps/p1}:/mnt/out"]
+    environment: {COMPONENT_NAME: enb_zmq, MCC: "001", MNC: "01", TAC: "1", MME_IP: 172.28.10.40, SRS_ENB_IP: 172.28.10.41, SRS_UE_IP: 172.28.10.42}
+    networks: {p1: {ipv4_address: 172.28.10.41}}
+
+  srsue:
+    profiles: ["ran"]
+    image: docker_srslte
+    privileged: true
+    volumes: ["./epc/loadtest/ran:/mnt/srslte", "${P1_OUT:-./loadtest/pcaps/p1}:/mnt/out"]
+    env_file: [{path: ./deploy/p1/ue.env, required: false}]
+    environment: {COMPONENT_NAME: ue_zmq, MCC: "001", MNC: "01", TAC: "1", SRS_ENB_IP: 172.28.10.41, SRS_UE_IP: 172.28.10.42}
+    networks: {p1: {ipv4_address: 172.28.10.42}}
+
+networks:
+  p1:
+    driver: bridge
+    driver_opts: {com.docker.network.bridge.name: elisa-p1}
+    ipam: {config: [{subnet: 172.28.10.0/24, gateway: 172.28.10.1}]}
+
+volumes:
+  aot: {name: elisa-p1-aot, external: true}
+  fs-esl-conf: {name: elisa-p1-fs-esl-conf}

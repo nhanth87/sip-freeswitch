@@ -201,7 +201,7 @@ public class SbbRecoveryManagerImpl implements SbbRecoveryManager {
             return false;
         }
         if (Boolean.TRUE.equals(RECOVERING.get())) {
-            LOG.debug("R10 nested recovery blocked correlate=%s", key.correlate());
+            LOG.debug("R10 nested recovery blocked correlate={}", key.correlate());
             return false;
         }
         if (!inFlight.add(key.correlate())) {
@@ -255,7 +255,7 @@ public class SbbRecoveryManagerImpl implements SbbRecoveryManager {
             boolean won = owners.tryClaim(key.correlate(), localNodeId(), expectedGeneration);
             if (!won) {
                 claimLost.incrementAndGet();
-                LOG.debug("fence claim lost callId=%s expectedGen=%d", key.correlate(), expectedGeneration);
+                LOG.debug("fence claim lost callId={} expectedGen={}", key.correlate(), expectedGeneration);
                 return false;
             }
             claimWon.incrementAndGet();
@@ -263,7 +263,7 @@ public class SbbRecoveryManagerImpl implements SbbRecoveryManager {
             boolean ok = spawnAndRestore(key, /*failover*/ true);
             if (ok && sipRa != null && !hasRestoredWire(key.correlate())) {
                 blockedSipHa.incrementAndGet();
-                LOG.info("failover spawn ok callId=%s but SIP HA blocked until wire rebuild",
+                LOG.info("failover spawn ok callId={} but SIP HA blocked until wire rebuild",
                         key.correlate());
             } else if (ok && sipRa == null) {
                 blockedSipHa.incrementAndGet();
@@ -416,7 +416,7 @@ public class SbbRecoveryManagerImpl implements SbbRecoveryManager {
     private boolean spawnInvite(String callId, boolean failover) {
         Optional<InviteCmpSnapshot> snap = dialogCmp != null ? dialogCmp.load(callId) : Optional.empty();
         if (snap.isEmpty()) {
-            LOG.debug("no CMP for callId=%s — cannot spawn", callId);
+            LOG.debug("no CMP for callId={} — cannot spawn", callId);
             return false;
         }
         if (DialogCheckpoint.STATE_TERMINATED.equals(snap.get().dialogState())) {
@@ -445,7 +445,7 @@ public class SbbRecoveryManagerImpl implements SbbRecoveryManager {
         try {
             SimpleSbbLocalObject existing = container.getSbbLocalObject(entityId);
             if (existing == null || existing.isRemoved()) {
-                container.acquireEntity(entityId, ScscfInviteSbb.class);
+                container.acquireEntity(entityId, ScscfInviteSbb.$Concrete.class);
                 existing = container.getSbbLocalObject(entityId);
             }
             if (existing == null) {
@@ -470,7 +470,7 @@ public class SbbRecoveryManagerImpl implements SbbRecoveryManager {
             }
             return false;
         } catch (RuntimeException ex) {
-            LOG.warn("spawnInvite failed callId=%s", callId, ex);
+            LOG.warn("spawnInvite failed callId={}", callId, ex);
             return false;
         }
     }
@@ -491,7 +491,7 @@ public class SbbRecoveryManagerImpl implements SbbRecoveryManager {
         try {
             SimpleSbbLocalObject existing = container.getSbbLocalObject(entityId);
             if (existing == null || existing.isRemoved()) {
-                container.acquireEntity(entityId, CallSessionSbb.class);
+                container.acquireEntity(entityId, CallSessionSbb.$Concrete.class);
                 existing = container.getSbbLocalObject(entityId);
             }
             if (existing == null) {
@@ -508,7 +508,7 @@ public class SbbRecoveryManagerImpl implements SbbRecoveryManager {
                 return false;
             }
         } catch (RuntimeException ex) {
-            LOG.warn("spawnCallSession failed fs=%s", fsUuid, ex);
+            LOG.warn("spawnCallSession failed fs={}", fsUuid, ex);
             return false;
         }
     }
@@ -524,7 +524,7 @@ public class SbbRecoveryManagerImpl implements SbbRecoveryManager {
                     session.startedAt() != null ? session.startedAt().toEpochMilli() : 0L,
                     session.updatedAt() != null ? session.updatedAt().toEpochMilli() : 0L);
         } catch (RuntimeException ex) {
-            LOG.debug("profile warm failed fs=%s", session.fsUuid(), ex);
+            LOG.debug("profile warm failed fs={}", session.fsUuid(), ex);
         }
     }
 

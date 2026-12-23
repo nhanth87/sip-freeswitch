@@ -6,10 +6,31 @@
 - ESL soft-fails when FS is down; admin must show `eslLive=false`, never fake REGED.
 - Hot-path SIP: DEBUG only for message bodies (CPS).
 - UI lives on disk beside the jar; set `sf.html-dir` / `APP_HOME`.
-- Dev login `admin/admin` must be disabled for prod (`sf.admin.dev-login=false`) and change HMAC secret + API key.
+- Dev login is retired (W15): no `admin/admin`; the bootstrap ADMIN comes from `SF_ADMIN_BOOTSTRAP_PASSWORD` and must change it at first login, and the HMAC secret + API key must be non-default (`StartupSecrets` refuses known-public values).
 - Module name is **elisa** (not sip-servlet).
 - **Backport to micro-jainslee `ra-sip-servlet`:** IMS P-header extract/forward, BYE dialog defer until 200, TURN/`preferRelayCandidate` (rtp_redirect), SIP-only not SBC — see `jain-slee/.../ra-sip-servlet/LESSONS_ELISA.md`.
 - **Grill 2026-08-06:** URI-only From/To; dialog `remotePeer` for trunk; ProxySbb BYE→FS then 200 UA; no fake TURN relay candidate.
+
+## Tests run on our own core — no substitutes, no silent bugs (owner rule, 2026-12-18)
+
+**Rule:** all tests run on the Elisa MVNO core of this repo. Do not assemble other projects' parts, report PASS, and leave the bug unmentioned. Binding text: [`AGENTS.md`](../../AGENTS.md) § Tests run on our own core.
+
+**What went wrong here (found by reading the code and captures, 2026-12-18):**
+
+| Reported | Reality |
+|---|---|
+| Open5GS × Elisa test, 2026-08-10: several PASS rows | HSS, SMF, UPF and PCRF were open5gs. Those rows say nothing about our EPC. |
+| "Attach works", PFCP cause 1 | `UpfPfcpSbb` builds the GTP commands into `lastCommands` and nothing runs them. `ran-attach.pcap` has no GTP-U: no user data ever crossed our SGW / PGW. |
+| `sgwu` / `pgwu` services up | `alpine sleep` placeholders. |
+| REGISTER OK with Cx down | `CxClient` falls back to HSS-lite with only a WARN, so the broken Cx link looks healthy. |
+| VoLTE core call (2026-10-29) | Signalling and RTP were real, but the UE was SIPp on the host: the call did not cross the EPC. |
+| Attach successful, 2026-11-26 | First attempt failed (Create Session answered after 11.6 s, MME gave up at 7.5 s); only the retry passed. |
+
+**How to apply:**
+1. Before a run, list the node behind each role. If a core role is not ours, do not run it as a test of our core. Clients that connect into the core are allowed: srsUE/srsENB, open5gs/free5gc MME/AMF, SIPp.
+2. Run with fallbacks off; a missing peer must fail loudly.
+3. Assert each hop from the pcap, not from a log line, a health check or a final "success" string.
+4. Write the result as PASS / FAIL / NOT TESTED per hop, with every bug and retry next to it, and add open bugs to [`PENDING-ISSUES.md`](../status/PENDING-ISSUES.md).
 
 ## Shared lab lessons (2026-08)
 
@@ -149,3 +170,50 @@ INVITE `sip:1000` → FS-2 200 / ACK / one BYE + 200 per leg), `elisa-stray-bye-
   a known SIPp call" and SIPp retransmits forever. Use `[call_id]` (or `-cid_str`).
 - **Lab AKA subscriber for SIPp**: SIPp copies `aka_K` / `aka_OP` / `aka_AMF` as raw bytes, so `akasipp` needs
   Ki = hex(K string), OPc from OP, **AMF = 3830** ("80" as ASCII). AMF 8000 → SIPp "MAC != expectedMAC".
+
+## CMP SBB made concrete → auto-deployed bare instance ate every Cx answer (P1, 2026-12-22)
+
+- **What broke:** w31 (P1-27, IES convergence) removed `abstract` from `ScscfInviteSbb`, `DiameterCxSbb` and
+  `CallSessionSbb` so the IES dispatcher could instantiate them. They still carried `@SbbAnnotation`, so
+  micro-jainslee's auto-deploy (classpath `sbb-index.properties`, inside `container.start()`) now *could* create one
+  shared instance of each, before any RA was registered → `Unresolved @InjectRa` ×3 per CSCF. `mapEventToSbb(…,
+  "DiameterCxSbb")` looks up `sbbs.get(name)` before the pooled type, so every Diameter answer went to that bare
+  instance (null RA port, null `CxClient`). REGISTER red in every P1 run from 06:29 to 21:52.
+- **Fix (keeps the JAIN SLEE component shape and the 3-port RA contract):** the SBB class stays **abstract** with
+  abstract CMP accessors (auto-deploy cannot instantiate it); `$Concrete` plays the SLEE-generated concrete class:
+  CMP accessors + a delegating `@InitialEventSelect` (the dispatcher reads only the registered type's declared
+  methods). `ElisaBootstrap` registers and maps the `$Concrete` class (`X.$Concrete.class.getName()`), recovery
+  acquires `$Concrete`. RAs unchanged: `RaEndpointPort` + `RaCommandPort` + `RaBootstrapPort`; `@InjectRa` on the
+  abstract class is injected into `$Concrete` (the pool walks superclasses).
+- **Guard:** `SbbComponentWiringContainerTest` — real container in bootstrap order, a test RA with the three ports,
+  the event fired through `RaBootstrapPort.fireEvent`; asserts abstract classes, no auto-deployed bare instance,
+  handling entity built by the registered factory with the RA command port injected. Fails on the old w31 (2 of 3).
+- **Process lessons:** (1) a red stack run after a merge → take the merge back first; four red runs passed before
+  anyone did. (2) "Unresolved @InjectRa" in the log of a run is a FAIL signal, never noise. (3) A merge patch is a
+  snapshot: an agent kept editing the worktree after `merge.sh` wrote it, so rebuilding a file from the patch lost
+  that edit (recovered from the opencode log). Work from the worktree, never from an old patch.
+- **Second w31 bug, hidden behind the first:** the I-CSCF keyed REGISTER by AOR and removed the entity after it,
+  while its responses were `continuing` on `SIP:<Call-ID>`: the S-CSCF's 401 reached the I-CSCF and was dropped
+  (run 2026-12-22 23:08: UAR/MAR/SAR all 2001, 0 × 401 back to the UE). RFC 3261 §16.7: a response with no
+  matching client transaction MUST still be processed, so I-CSCF responses are now `initial`. The P-CSCF was
+  right (REGISTER and its response share the Call-ID entity until the final response, TS 24.229 §5.2.2).
+- **Not verified against text:** JSR 240 (JAIN SLEE 1.1) is not on this machine, so the claim "the SLEE invokes the
+  IES on an SBB object of the component" is from the project's own compliance notes, not the spec text.
+
+## Cold start measured, not guessed (P1 W30, 2026-12-23)
+
+- **Measure first.** JFR on every JVM (`JVM_JFR_DIR`, off by default) showed the first Gx CCR and the first
+  S6a AIR waiting on jar reads (20-310 ms each) with the JVM at 1-5 % CPU. The lab's docker storage is a
+  rotational disk and the host swaps; page cache loses the jars during a run. The earlier AOT experiment was
+  judged without this: its cache key changes with every build, so the first run after a build is always cold.
+- **`@ApplicationScoped` is lazy.** A bean's `@PostConstruct` runs on its first call. Stores that open
+  Infinispan caches were built inside the first REGISTER/INVITE; two background schedulers never started at
+  all (P1-76). Start work belongs in `@Startup` beans; `StartupOrderTest` guards it.
+- **A per-role class list survives a rebuild; the AOT cache does not.** `ClassPreloader` loads the previous
+  run's classes (no initialisation) before the endpoints bind. With `-XX:AOTCacheOutput` a second JVM runs at
+  exit and inherits `-Xlog`: give each JVM its own file (`%p`) or the list is overwritten.
+- **JFR and the AOT cache do not combine** (JFR off while recording a cache; a cache recorded without jdk.jfr
+  is refused). A diagnostic JFR run measures without AOT; say so in the report.
+- **A test client must follow the RFC too.** SIPp as pid 1 of a fresh container sent the same Call-ID and
+  branch in every run (RFC 3261 §8.1.1.4 / §8.1.1.7) and inflated the retransmission count. Check what a
+  "retransmission" really is (same message on the same hop) before chasing it.

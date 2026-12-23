@@ -16,13 +16,23 @@ package et.epc.pgwc;
  *       Diameter port (default 3868). Carried for endpoint-config parity — the
  *       transport dial itself stays on {@code diameter-ra}/epc-host.</li>
  *   <li>{@code EPC_PCRF_CCR_TIMEOUT_MS} ({@code epc.pcrf.ccr.timeout-ms}):
- *       CCR→CCA wait before static fail-open fallback (default 2000).</li>
+ *       CCR→CCA wait (default 2000).</li>
+ *   <li>{@code EPC_PCRF_NO_ANSWER} ({@code epc.pcrf.no-answer}): what happens to a new PDN connection
+ *       when the PCRF is not connected or stays silent. {@code reject} (default): the S5-C Create
+ *       Session is rejected. {@code local}: it is accepted with the local static policy, and a WARN is
+ *       logged for each one. TS 29.212 §4.5.1 covers only an answer with an error; the silent PCRF is
+ *       left to the operator, so this is a setting and never an implicit fallback.</li>
  *   <li>{@code EPC_PCRF_DEST_REALM} ({@code epc.pcrf.dest.realm}):
  *       Destination-Realm on the CCR (default {@code epc.lab}).</li>
  * </ul>
  */
 public record GxWireConfig(boolean wire, String peerHost, int peerPort,
-                           long ccrTimeoutMs, String destRealm) {
+                           long ccrTimeoutMs, String destRealm, boolean localPolicyOnNoAnswer) {
+
+    /** {@code reject} when the PCRF does not answer. */
+    public GxWireConfig(boolean wire, String peerHost, int peerPort, long ccrTimeoutMs, String destRealm) {
+        this(wire, peerHost, peerPort, ccrTimeoutMs, destRealm, false);
+    }
 
     public static final String MODE_IN_PROCESS = "in-process";
     public static final String MODE_WIRE = "wire";
@@ -57,7 +67,8 @@ public record GxWireConfig(boolean wire, String peerHost, int peerPort,
         long timeout = parseLong(lookup("EPC_PCRF_CCR_TIMEOUT_MS", "epc.pcrf.ccr.timeout-ms",
                 Long.toString(DEFAULT_CCR_TIMEOUT_MS)), DEFAULT_CCR_TIMEOUT_MS);
         String realm = lookup("EPC_PCRF_DEST_REALM", "epc.pcrf.dest.realm", DEFAULT_DEST_REALM);
-        return new GxWireConfig(wire, host, port, timeout, realm);
+        boolean local = "local".equalsIgnoreCase(lookup("EPC_PCRF_NO_ANSWER", "epc.pcrf.no-answer", "reject"));
+        return new GxWireConfig(wire, host, port, timeout, realm, local);
     }
 
     static String lookup(String env, String sysProp, String def) {

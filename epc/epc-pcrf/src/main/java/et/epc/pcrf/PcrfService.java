@@ -3,20 +3,25 @@ package et.epc.pcrf;
 import et.epc.api.QosProfile;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
-/**
- * PCRF core: policy lookup for an IP-CAN session keyed by {@code (imsi, apn)}.
- * Decisions are cache-first (read-through {@link PccCache}) with the durable
- * rule set living in {@link PolicyRepository}; no per-packet DB writes.
- */
+/** PCRF policy core and the repository seam shared by Gx and Rx procedures. */
 public final class PcrfService {
 
-    /** Pilot monitoring key used on every Gx Usage-Monitoring-Information AVP. */
     public static final String MONITORING_KEY = "pilot-volume";
+
+    /**
+     * Event-Trigger subscription set provisioned to the PCEF in every CCA/RAR (TS 29.212 §4.5.3):
+     * USER_LOCATION_CHANGE (13), UE_TIME_ZONE_CHANGE (25) and RESOURCE_RELEASE (53) - the PCRF
+     * needs the user location, the UE time zone and the RAN/NAS release cause of a bearer loss
+     * (TS 23.401 §5.4.4.2 step 4). Operator policy: {@link #withEventTriggers(Long...)} replaces it.
+     */
+    public static final List<Long> DEFAULT_EVENT_TRIGGERS = List.of(13L, 25L, 53L);
 
     private final PccCache cache;
     private final PolicyRepository repo;
-    private volatile long usageMonitorThreshold = 1_000_000_000L; // 1 GB pilot default
+    private volatile long usageMonitorThreshold = 1_000_000_000L;
+    private volatile List<Long> eventTriggers = DEFAULT_EVENT_TRIGGERS;
 
     public PcrfService(PccCache cache) {
         this(cache, null);
@@ -27,9 +32,20 @@ public final class PcrfService {
         this.repo = repo;
     }
 
-    /** Embedded standalone default: in-heap read-through cache with no durable repo. */
+    /** Standalone mode has a real heap store, including Rx session/RAR state. */
     public static PcrfService withHeapPolicy() {
-        return new PcrfService(new HeapPccCache());
+        HeapPolicyRepository repo = new HeapPolicyRepository();
+        return new PcrfService(new HeapPccCache(repo), repo);
+    }
+
+    /** Host wiring seam for a repository shared by more than one PCRF instance. */
+    public static PcrfService withRepository(PolicyRepository repo) {
+        Objects.requireNonNull(repo);
+        return new PcrfService(new HeapPccCache(repo), repo);
+    }
+
+    public Optional<PolicyRepository> policyRepository() {
+        return Optional.ofNullable(repo);
     }
 
     public PccDecision decide(String imsi, String apn) {
@@ -51,22 +67,116 @@ public final class PcrfService {
         return usageMonitorThreshold;
     }
 
-    /** Persist the decision snapshot beyond the cache; repo may be null in tests. */
-    public void persistDecision(String sessionId, String imsi, String apn,
-                                String ueIpv4, long chargingId, PccDecision decision) {
-        if (repo == null) {
-            return;
+    /** Replace the Event-Trigger set provisioned to the PCEF (an empty list provisions none). */
+    public PcrfService withEventTriggers(Long... triggers) {
+        List<Long> next = new java.util.ArrayList<>();
+        if (triggers != null) {
+            for (Long t : triggers) {
+                if (t != null && !next.contains(t)) {
+                    next.add(t);
+                }
+            }
         }
-        repo.upsertIpCanSession(sessionId, imsi, apn, ueIpv4, chargingId,
-                GxHandler.toDecisionJson(decision));
+        this.eventTriggers = List.copyOf(next);
+        return this;
     }
 
-    /**
-     * Active Gx Session-Ids for {@code (imsi, apn)} from the durable store —
-     * the RAR fan-out target list on an admin policy change. Empty when no
-     * durable repo is wired (heap/lab path).
-     */
-    /** CCR-T: forget the IP-CAN session (TS 29.212 §4.5.7). */
+    /** The complete Event-Trigger set the PCRF provisions in CCA/RAR (§4.5.3). */
+    public List<Long> eventTriggers() {
+        return eventTriggers;
+    }
+
+    /** Legacy decision-only snapshot retained for existing callers. */
+    public void persistDecision(String sessionId, String imsi, String apn,
+                                String ueIpv4, long chargingId, PccDecision decision) {
+        if (repo != null) {
+            repo.upsertIpCanSession(sessionId, imsi, apn, ueIpv4, chargingId,
+                    GxHandler.toDecisionJson(decision));
+        }
+    }
+
+    /** Full CCR persistence used by the live Gx path (TS 29.212 §5.6.2). */
+    public void persistDecision(GxHandler.GxCcr ccr, PccDecision decision) {
+        if (repo == null) {
+            throw new IllegalStateException("PCRF has no policy repository");
+        }
+        repo.upsertIpCanSession(new IpCanSession(ccr.sessionId(), ccr.imsi(), ccr.apn(),
+                emptyToNull(ccr.framedIp()), emptyToNull(ccr.framedIpv6Prefix()),
+                ccr.chargingId(), GxHandler.toDecisionJson(decision),
+                emptyToNull(ccr.originHost()), emptyToNull(ccr.originRealm()),
+                ccr.ipCanType(), ccr.ratType(), ccr.anChargingIdentifier()));
+    }
+
+    public Optional<IpCanSession> ipCanByIpv4(String ueIpv4) {
+        return repo == null ? Optional.empty() : repo.findIpCanSessionByUeIpv4(ueIpv4);
+    }
+
+    public Optional<IpCanSession> ipCanByIpv6(String ueIpv6) {
+        return repo == null ? Optional.empty() : repo.findIpCanSessionByUeIpv6(ueIpv6);
+    }
+
+    public Optional<IpCanSession> ipCanSession(String sessionId) {
+        return repo == null ? Optional.empty() : repo.findIpCanSession(sessionId);
+    }
+
+    public boolean rxStoreAvailable() {
+        return repo != null && repo.supportsRxSessions();
+    }
+
+    public Optional<RxAfSession> afSession(String afSessionId) {
+        return repo == null ? Optional.empty() : repo.findAfSession(afSessionId);
+    }
+
+    public void saveAfSession(RxAfSession session) {
+        requireRxStore();
+        repo.saveAfSession(session);
+    }
+
+    public boolean tryStartGxRar(GxRarOperation operation) {
+        requireRxStore();
+        return repo.tryStartGxRar(operation);
+    }
+
+    public Optional<GxRarOperation> gxRar(String ipCanSessionId) {
+        return repo == null ? Optional.empty() : repo.findGxRar(ipCanSessionId);
+    }
+
+    public boolean completeGxRar(GxRarOperation operation, RxAfSession.State outcome,
+                                 long aaaResult) {
+        requireRxStore();
+        return repo.completeGxRar(operation, outcome, aaaResult);
+    }
+
+    public boolean completeRxRar(String afSessionId, String operationId) {
+        requireRxStore();
+        return repo.completeRxRar(afSessionId, operationId);
+    }
+
+    public boolean tryStartRxRar(String afSessionId, String operationId) {
+        requireRxStore();
+        return repo.tryStartRxRar(afSessionId, operationId);
+    }
+
+    public Optional<String> rxRar(String afSessionId) {
+        return repo == null ? Optional.empty() : repo.findRxRar(afSessionId);
+    }
+
+    public Optional<RxAfSession> nextGxRarCandidate(String ipCanSessionId) {
+        return repo == null ? Optional.empty() : repo.findNextGxRarCandidate(ipCanSessionId);
+    }
+
+    /** AF sessions that must be aborted when their IP-CAN session ends (TS 29.214 §4.4.6.1). */
+    public List<RxAfSession> afSessionsForIpCan(String ipCanSessionId) {
+        return repo == null ? List.of() : repo.afSessionsForIpCanSession(ipCanSessionId);
+    }
+
+    private void requireRxStore() {
+        if (!rxStoreAvailable()) {
+            throw new IllegalStateException("PCRF Rx repository is not wired");
+        }
+    }
+
+    /** CCR-T: forget the IP-CAN session and dependent Rx procedures (TS 29.212 §4.5.7). */
     public void terminate(String sessionId) {
         if (repo != null && sessionId != null) {
             repo.deleteIpCanSession(sessionId);
@@ -83,18 +193,6 @@ public final class PcrfService {
         return ids == null ? List.of() : List.copyOf(ids);
     }
 
-    /**
-     * Admin policy-change hook (Phase C3): invalidate the cached rule set for
-     * {@code (imsi, apn)} — ISPN-dist when the host wired Infinispan — and
-     * return the fresh decision re-read through the durable store. The caller
-     * (EpcConfigResource owner) writes {@code epc_pcc_rule} first, then invokes
-     * this and pushes RAR via {@code PcrfSbb.pushRarOnPolicyChange}.
-     */
-    /**
-     * Admin rule write (TS 29.212 §4.5.2 PCRF-initiated provisioning): persist the PCC rule
-     * for {@code apn} and return the IMSIs with IP-CAN sessions on that APN — the caller
-     * re-decides and pushes RAR for each via {@code PcrfSbb.pushRarOnPolicyChange}.
-     */
     public List<String> updateRule(String apn, PccRule rule) {
         Objects.requireNonNull(apn);
         Objects.requireNonNull(rule);
@@ -120,9 +218,11 @@ public final class PcrfService {
         return QosProfile.pilotDefault();
     }
 
-    /** Convenience used by tests and the Rx/Gx handlers to source a decision. */
     public boolean isEmpty(String imsi, String apn) {
-        List<PccRule> rules = cache.rulesFor(imsi, apn);
-        return rules.isEmpty();
+        return cache.rulesFor(imsi, apn).isEmpty();
+    }
+
+    private static String emptyToNull(String value) {
+        return value == null || value.isBlank() ? null : value;
     }
 }

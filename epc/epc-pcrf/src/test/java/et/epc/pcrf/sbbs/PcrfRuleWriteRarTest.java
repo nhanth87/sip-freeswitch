@@ -81,8 +81,18 @@ class PcrfRuleWriteRarTest {
 
     @Test
     void writeWithoutDurableRepoIsRefused() {
-        PcrfService heapOnly = PcrfService.withHeapPolicy();
-        assertThrows(IllegalStateException.class, () -> heapOnly.updateRule("internet", videoGbr()));
+        // A repository that cannot persist rules (the interface default) is refused visibly.
+        PolicyRepository readOnly = new PolicyRepository() {
+            @Override public List<PccRule> loadRules(String imsi, String apn) {
+                return List.of();
+            }
+            @Override public void upsertIpCanSession(String s, String i, String a, String u,
+                                                     long c, String j) {
+            }
+        };
+        PcrfService service = new PcrfService(new HeapPccCache(readOnly), readOnly);
+        assertThrows(UnsupportedOperationException.class,
+                () -> service.updateRule("internet", videoGbr()));
     }
 
     @Test

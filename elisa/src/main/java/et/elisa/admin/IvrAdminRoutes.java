@@ -16,7 +16,6 @@ import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.QueryParam;
-import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import java.net.URI;
@@ -46,10 +45,14 @@ public class IvrAdminRoutes {
                                @FormParam("xmlOverride") String xmlOverride,
                                @HeaderParam("Cookie") String cookie,
                                @HeaderParam("X-SF-Admin-Key") String key,
-                               @QueryParam("key") String keyQ) {
-        PortalAuthService.Session session = requireOps(cookie, key, keyQ);
+                               @QueryParam("key") String keyQ,
+                               @FormParam("csrf") String csrf,
+                               @HeaderParam("X-SF-CSRF") String csrfHeader) {
+        AdminAccess.Principal p = requireOps(cookie, key, keyQ);
+        AdminAccess.requireCsrf(p, csrf, csrfHeader);
+        PortalAuthService.Session session = p.adminSession();
         if (!tenants.canAccess(session, tenantId)) {
-            return Response.status(403).build();
+            throw AdminAccess.forbidden("tenant not accessible");
         }
         SfIvrMenu m = new SfIvrMenu();
         m.tenantId = tenantId.trim();
@@ -73,11 +76,15 @@ public class IvrAdminRoutes {
                                 @FormParam("destination") String destination,
                                 @HeaderParam("Cookie") String cookie,
                                 @HeaderParam("X-SF-Admin-Key") String key,
-                                @QueryParam("key") String keyQ) {
-        PortalAuthService.Session session = requireOps(cookie, key, keyQ);
+                                @QueryParam("key") String keyQ,
+                                @FormParam("csrf") String csrf,
+                                @HeaderParam("X-SF-CSRF") String csrfHeader) {
+        AdminAccess.Principal p = requireOps(cookie, key, keyQ);
+        AdminAccess.requireCsrf(p, csrf, csrfHeader);
+        PortalAuthService.Session session = p.adminSession();
         SfIvrMenu menu = SfIvrMenu.findById(menuId);
         if (menu == null || !tenants.canAccess(session, menu.tenantId)) {
-            return Response.status(403).build();
+            throw AdminAccess.forbidden("tenant not accessible");
         }
         SfIvrEntry e = new SfIvrEntry();
         e.menuId = menuId;
@@ -96,15 +103,19 @@ public class IvrAdminRoutes {
     public Response publishMenu(@PathParam("menuId") Long menuId,
                                 @HeaderParam("Cookie") String cookie,
                                 @HeaderParam("X-SF-Admin-Key") String key,
-                                @QueryParam("key") String keyQ) {
-        PortalAuthService.Session session = requireOps(cookie, key, keyQ);
+                                @QueryParam("key") String keyQ,
+                                @HeaderParam("X-SF-CSRF") String csrfHeader) {
+        AdminAccess.Principal p = requireOps(cookie, key, keyQ);
+        AdminAccess.requireCsrf(p, null, csrfHeader);
         SfIvrMenu menu = SfIvrMenu.findById(menuId);
-        if (menu == null || !tenants.canAccess(session, menu.tenantId)) {
-            return Response.status(403).build();
+        if (menu == null || !tenants.canAccess(p.adminSession(), menu.tenantId)) {
+            throw AdminAccess.forbidden("tenant not accessible");
         }
         try {
             Map<String, Object> result = publish.publish(menu);
-            return Response.ok(result).build();
+            boolean ok = Boolean.TRUE.equals(result.get("ok"));
+            // S10.1: a reload that failed is not a success response.
+            return Response.status(ok ? 200 : 502).entity(result).build();
         } catch (Exception e) {
             return Response.status(500).entity(Map.of(
                     "ok", false,
@@ -119,9 +130,9 @@ public class IvrAdminRoutes {
                           @HeaderParam("X-SF-Admin-Key") String key,
                           @QueryParam("key") String keyQ) {
         PortalAuthService.Session session = auth.resolve(cookie).orElse(null);
-        boolean keyOk = apiKey != null && (apiKey.equals(key) || apiKey.equals(keyQ));
+        boolean keyOk = AdminCredentials.keyOk(apiKey, key, keyQ);
         if (!keyOk && (session == null || !PortalAuthService.mayOperate(session, false))) {
-            return "<p class=\"hint\">forbidden</p>";
+            throw AdminAccess.forbidden("operator access required");
         }
         List<SfIvrMenu> menus = SfIvrMenu.listAll();
         StringBuilder sb = new StringBuilder();
@@ -137,7 +148,7 @@ public class IvrAdminRoutes {
                     .append("<td class=\"mono\">").append(entries.size()).append(" keys</td>")
                     .append("<td><button type=\"button\" class=\"btn\" hx-post=\"/admin/ivr/publish/")
                     .append(m.id)
-                    .append("\" hx-swap=\"none\">Publish</button></td></tr>");
+                    .append("\" hx-swap=\"none\" hx-on::after-request=\"sfIvrPublished(event)\">Publish</button></td></tr>");
         }
         if (sb.isEmpty()) {
             return "<p class=\"hint\">No IVR menus — create one above.</p>";
@@ -160,14 +171,7 @@ public class IvrAdminRoutes {
         return Response.ok(IvrXmlBuilder.build(m, entries)).build();
     }
 
-    private PortalAuthService.Session requireOps(String cookie, String key, String keyQ) {
-        PortalAuthService.Session session = auth.resolve(cookie).orElse(null);
-        if (session != null && PortalAuthService.mayOperate(session, false)) {
-            return session;
-        }
-        if (apiKey != null && (apiKey.equals(key) || apiKey.equals(keyQ))) {
-            return new PortalAuthService.Session("", "api-key", PortalAuthService.ROLE_ADMIN, null, Instant.now());
-        }
-        throw new WebApplicationException(Response.Status.FORBIDDEN);
+    private AdminAccess.Principal requireOps(String cookie, String key, String keyQ) {
+        return AdminAccess.requireOperator(AdminAccess.resolve(auth, apiKey, cookie, key, keyQ));
     }
 }

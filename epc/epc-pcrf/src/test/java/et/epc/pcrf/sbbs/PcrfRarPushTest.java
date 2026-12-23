@@ -49,8 +49,10 @@ class PcrfRarPushTest {
         DiameterAvp definition = child(install, 1003);
         DiameterAvp flowInfo = child(definition, 1058);
         assertNotNull(flowInfo, "definition must carry Flow-Information(1058)");
-        DiameterAvp flowStatus = child(flowInfo, 511);
-        assertNotNull(flowStatus, "Flow-Information must carry Flow-Status(511)");
+        assertNotNull(child(flowInfo, 1080), "TS 29.212 §5.3.53: Flow-Information carries Flow-Direction");
+        // TS 29.212 §5.3.4: Flow-Status belongs to Charging-Rule-Definition, not Flow-Information.
+        DiameterAvp flowStatus = child(definition, 511);
+        assertNotNull(flowStatus, "Charging-Rule-Definition must carry Flow-Status(511)");
         assertEquals(2L, flowStatus.asUnsigned32(), "TS 29.214 §5.3.11 ENABLED = 2");
     }
 

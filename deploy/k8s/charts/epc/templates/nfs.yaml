@@ -97,6 +97,9 @@ spec:
             - {name: EPC_DB_USERNAME, value: epc}
             - name: EPC_DB_PASSWORD
               valueFrom: {secretKeyRef: {name: {{ $root.Values.dbSecret }}, key: password}}
+            # W15: HSS/AuC KEK from the cluster secret — never the public test default.
+            - name: EPC_KEK_HEX
+              valueFrom: {secretKeyRef: {name: {{ $root.Values.kekSecret }}, key: kek-hex}}
             - {name: EPC_DIAMETER_ORIGIN_HOST, value: "$(POD_NAME).{{ $root.Values.realm }}"}
             - {name: EPC_DIAMETER_ORIGIN_REALM, value: {{ $root.Values.realm }}}
             {{- if $nf.gxServer }}

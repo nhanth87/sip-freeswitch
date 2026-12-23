@@ -5,14 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <title>ELISA IVR</title>
   <script>(function(){try{var t=localStorage.getItem('sf-theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);else document.documentElement.setAttribute('data-theme','dark')}catch(e){document.documentElement.setAttribute('data-theme','dark')}})()</script>
-  <link rel="preconnect" href="https://fonts.googleapis.com"/>
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
-  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600;9..40,700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet"/>
   <link rel="stylesheet" href="/admin/static/admin.css"/>
   <script src="/admin/static/htmx.min.js"></script>
   <script defer src="/admin/static/sf-shell.js"></script>
   <script defer src="/admin/static/alpine.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs/loader.js"></script>
 </head>
 <body class="sf-app" x-data="sfShell()">
 <div class="sf-layout" :class="{'rail-collapsed': railCollapsed, 'rail-open': mobileOpen}">
@@ -26,17 +22,18 @@
       <div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap">{{AUTH_NAV}}</div>
     </div>
     <main class="sf-main">
+      <div class="notice-slot">{{SUCCESS_BANNER}}{{NOTICE}}</div>
 
 <p class="eyebrow">Management</p>
 <div class="ops-section-indent" x-data="{showXml:false}">
   <h1>IVR menus</h1>
-  <p class="hint">Normalized menus + digit entries. xml_curl: <code class="mono">/admin/ivr/xml/{tenant}/{name}</code>. Optional Monaco override.</p>
+  <p class="hint">Normalized menus + digit entries. xml_curl: <code class="mono">/admin/ivr/xml/{tenant}/{name}</code>. Optional XML override (plain textarea).</p>
   <form class="panel" method="post" action="/admin/ivr/menus" style="margin:1rem 0;display:grid;gap:.5rem;max-width:40rem">
     <label>Tenant id <input name="tenantId" class="mono" required/></label>
     <label>Menu name <input name="name" value="main" required/></label>
     <label>Greeting prompt / file <input name="greeting" placeholder="ivr/welcome.wav"/></label>
     <label>Timeout ms <input name="timeoutMs" type="number" value="5000"/></label>
-    <label><input type="checkbox" @change="showXml=$event.target.checked"/> Edit XML override (Monaco)</label>
+    <label><input type="checkbox" @change="showXml=$event.target.checked"/> Edit XML override</label>
     <div x-show="showXml">
       <label>xml_override <textarea id="ivr-xml" name="xmlOverride" class="mono" rows="8" placeholder="<!-- optional full FreeSWITCH XML -->"></textarea></label>
     </div>
@@ -55,5 +52,16 @@
     </main>
   </div>
 </div>
+<script>
+  /* S10.1: the Publish response used to be discarded; show the real outcome. */
+  function sfIvrPublished(ev) {
+    const xhr = ev && ev.detail ? ev.detail.xhr : null;
+    let data = {};
+    try { data = JSON.parse((xhr && xhr.responseText) || '{}'); } catch (_) { data = {}; }
+    const ok = !!xhr && xhr.status >= 200 && xhr.status < 300 && data.ok !== false;
+    const msg = data.message || (ok ? 'Published' : 'Publish failed');
+    if (window.SfAdmin) window.SfAdmin.toast(msg, ok ? 'ok' : 'error');
+  }
+</script>
 </body>
 </html>

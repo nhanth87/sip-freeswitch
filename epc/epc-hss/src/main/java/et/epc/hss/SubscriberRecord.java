@@ -20,6 +20,10 @@ public final class SubscriberRecord {
     private volatile String impuRegState = "NOT_REGISTERED";
     /** S-CSCF URI stored alongside the IMPU registration state (Cx SAR/RTR). */
     private volatile String scscfUri;
+    /** Origin-Host of the S-CSCF that last sent a Cx request (TS 29.228 §8.1.1 Diameter client address). */
+    private volatile String scscfOriginHost;
+    /** Origin-Realm of that S-CSCF (RFC 6733 §4.3.1: Destination-Host and Destination-Realm for RTR/PPR). */
+    private volatile String scscfOriginRealm;
 
     public SubscriberRecord(SubscriberProfile profile, long sqn) {
         this.profile = profile;
@@ -48,8 +52,19 @@ public final class SubscriberRecord {
         return sqn.updateAndGet(et.epc.crypto.Sqn::next);
     }
 
+    /** Raise the counter to at least {@code next} (monotonic). For the re-sync rule use {@link #resetSqn}. */
     public void forceSqn(long next) {
         sqn.updateAndGet(cur -> Math.max(cur, next));
+    }
+
+    /**
+     * TS 33.102 §6.3.5 step 5: after a verified AUTS the HE resets its counter to the value
+     * recovered from the USIM, {@code SQN_HE := SQN_MS}. This is an assignment, not a maximum:
+     * the USIM only sent a synchronisation failure because the next {@code SQN_HE} was outside
+     * the range it accepts (Annex C.2), so keeping a larger HE value would keep rejecting.
+     */
+    public void resetSqn(long sqnMs) {
+        sqn.set(sqnMs);
     }
 
     public String servingMmeHost() {
@@ -119,5 +134,27 @@ public final class SubscriberRecord {
 
     public void setScscfUri(String uri) {
         this.scscfUri = uri;
+    }
+
+    /**
+     * Origin-Host of the S-CSCF that last contacted the HSS (TS 29.228 §8.1.1 compares this
+     * Diameter client address before an RTR to the old S-CSCF; RFC 6733 §6.1.3 puts it in
+     * Destination-Host of the server-initiated RTR/PPR).
+     */
+    public String scscfOriginHost() {
+        return scscfOriginHost;
+    }
+
+    public void setScscfOriginHost(String host) {
+        this.scscfOriginHost = host;
+    }
+
+    /** Origin-Realm of that S-CSCF; Destination-Realm of the RTR/PPR (RFC 6733 §6.1.3). */
+    public String scscfOriginRealm() {
+        return scscfOriginRealm;
+    }
+
+    public void setScscfOriginRealm(String realm) {
+        this.scscfOriginRealm = realm;
     }
 }

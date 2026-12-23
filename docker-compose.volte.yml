@@ -112,9 +112,13 @@ services:
 
   freeswitch:
     # mod_xml_curl (dialplan for sip:1000 from the S-CSCF: answer + tone) + lab core tuning.
-    volumes:
-      - ./freeswitch/conf/autoload_configs/modules.conf.xml:/etc/freeswitch/autoload_configs/modules.conf.xml:ro
-      - ./freeswitch/conf/autoload_configs/switch.conf.xml:/etc/freeswitch/autoload_configs/switch.conf.xml:ro
+    # W15: overlays ride the fs-esl-render service of the base file (render volume),
+    # not per-file binds over the rendered autoload_configs.
     networks: !override
       sf-net:
         ipv4_address: 172.20.10.30
+
+  fs-esl-render:
+    volumes:
+      - ./freeswitch/conf/autoload_configs/modules.conf.xml:/fs-overlays/modules.conf.xml:ro
+      - ./freeswitch/conf/autoload_configs/switch.conf.xml:/fs-overlays/switch.conf.xml:ro

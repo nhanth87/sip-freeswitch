@@ -1,6 +1,8 @@
 package et.epc.pcrf;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -43,6 +45,40 @@ class GxHandlerTest {
         assertEquals(42L, ccr.chargingId());
         assertEquals("1", ccr.requestType());
         assertEquals(1L, ccr.ccRequestNumber());
+    }
+
+    @Test
+    void parsesFramedIpv6PrefixAsItsOwnFamily() throws Exception {
+        byte[] value = {0, 64, 0x20, 0x01, 0x0d, (byte) 0xb8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        DiameterAvp prefix = DiameterAvp.octets(GxHandler.FRAMED_IPV6_PREFIX, 0L, value, true);
+        GxHandler.GxCcr ccr = GxHandler.GxCcr.parse(Map.of(
+                        GxHandler.SUBSCRIPTION_ID_DATA, "001010000000001",
+                        GxHandler.CALLED_STATION_ID, "ims"), List.of(prefix), "gx-v6");
+        assertEquals(null, ccr.framedIp());
+        assertEquals("2001:db8:1:0:0:0:0:0/64", ccr.framedIpv6Prefix());
+    }
+
+    /**
+     * TS 29.212 §5.3.22: Access-Network-Charging-Identifier-Gx is parsed as its own value
+     * (503 octets + scoped rule names), never from the 3GPP-Charging-Id.
+     */
+    @Test
+    void parsesAccessNetworkChargingIdentifierGx() {
+        DiameterAvp identifier = DiameterAvp.grouped3gpp(
+                GxHandler.ACCESS_NETWORK_CHARGING_IDENTIFIER_GX, List.of(
+                        DiameterAvp.octets(GxHandler.ACCESS_NETWORK_CHARGING_IDENTIFIER_VALUE,
+                                GxHandler.VENDOR_3GPP, new byte[]{0x0a, 0x0b}, true),
+                        DiameterAvp.utf8(GxHandler.CHARGING_RULE_NAME, GxHandler.VENDOR_3GPP,
+                                "rx-m1-f1-rtp", true)));
+
+        GxHandler.GxCcr ccr = GxHandler.GxCcr.parse(Map.of(
+                        GxHandler.SUBSCRIPTION_ID_DATA, "001010000000001",
+                        GxHandler.CALLED_STATION_ID, "ims",
+                        GxHandler.CHARGING_ID, "42"),
+                List.of(identifier), "gx-1");
+
+        assertEquals("0a0b#rx-m1-f1-rtp", ccr.anChargingIdentifier());
+        assertEquals(42L, ccr.chargingId(), "the 3GPP-Charging-Id is a different AVP");
     }
 
     @Test
@@ -150,6 +186,110 @@ class GxHandlerTest {
         assertNotNull(ambr);
         assertEquals(defaultQos.apnAmbrDlBps(), child(ambr.children(), 1040).asUnsigned32());
         assertEquals(defaultQos.apnAmbrUlBps(), child(ambr.children(), 1041).asUnsigned32());
+    }
+
+    /**
+     * TS 29.212 Table 5.3.0.1: inside the RAR's QoS-Information, Allocation-Retention-Priority,
+     * Priority-Level, Pre-emption-Capability/-Vulnerability are V-only (M must not be set),
+     * while QoS-Information itself and QoS-Class-Identifier carry M.
+     */
+    @Test
+    void rarQosGroupFlagsFollowTheGxTable() {
+        RxPccRule rule = new RxPccRule(1, 1, false, "rx-m1-f1-rtp", 1, 1, true, false,
+                64_000, 64_000, 64_000, 64_000, 2,
+                List.of(new RxFlow("permit in udp from a 1 to b 2", 2)));
+        DiameterAvp install = GxHandler.chargingRuleInstallStructured(List.of(rule));
+        DiameterAvp definition = install.children().getFirst();
+        DiameterAvp qos = child(definition.children(), GxHandler.QOS_INFORMATION);
+        assertTrue(qos.mandatory());
+        assertTrue(child(qos.children(), GxHandler.QOS_CLASS_IDENTIFIER).mandatory());
+        DiameterAvp arp = child(qos.children(), GxHandler.ALLOCATION_RETENTION_PRIORITY);
+        assertFalse(arp.mandatory());
+        assertFalse(child(arp.children(), GxHandler.PRIORITY_LEVEL).mandatory());
+        assertFalse(child(arp.children(), GxHandler.PRE_EMPTION_CAPABILITY).mandatory());
+        assertFalse(child(arp.children(), GxHandler.PRE_EMPTION_VULNERABILITY).mandatory());
+    }
+
+    /**
+     * TS 29.214 Table 5.3.0.1 (Content-Version row): the emitted AVP has the V-bit set and
+     * the M-bit clear (Must V / Must not M). Removing either check must fail this test.
+     */
+    @Test
+    void contentVersionEmitsVSetAndMClear() {
+        RxPccRule rule = new RxPccRule(1, 1, false, "rx-m1-f1-rtp", 1, 1, true, false,
+                64_000, 64_000, 64_000, 64_000, 2,
+                List.of(new RxFlow("permit in udp from a to b 2", 2)), 7L);
+        DiameterAvp install = GxHandler.chargingRuleInstallStructured(List.of(rule));
+        DiameterAvp definition = install.children().getFirst();
+        DiameterAvp cv = child(definition.children(), GxHandler.CONTENT_VERSION);
+        assertNotNull(cv, "a rule with a content version emits the Content-Version AVP");
+        assertEquals(GxHandler.VENDOR_3GPP, cv.vendorId(), "V-bit must be set (vendor AVP)");
+        assertFalse(cv.mandatory(), "M-bit must be clear");
+    }
+
+    /** TS 29.212 Table 5.3.0.1: Default-EPS-Bearer-QoS and APN-AMBR are V-only. */
+    @Test
+    void ccaDefaultBearerAndAmbrFlagsFollowTheGxTable() {
+        PccRule rule = PccRule.imsSignalQci5();
+        GxHandler handler = new GxHandler(pcrfWith(List.of(rule)));
+        List<DiameterAvp> body = handler.ccaStructured(
+                new GxHandler.GxCcr("gx-1", "001010000000001", "ims", "10.65.0.2", 42L, "1", 1L),
+                new PccDecision(List.of(rule), null, QosProfile.pilotDefault()));
+
+        DiameterAvp defaultBearer = child(body, GxHandler.DEFAULT_EPS_BEARER_QOS);
+        assertFalse(defaultBearer.mandatory());
+        assertTrue(child(defaultBearer.children(), GxHandler.QOS_CLASS_IDENTIFIER).mandatory());
+        DiameterAvp ambr = child(body, GxHandler.QOS_INFORMATION);
+        assertTrue(ambr.mandatory());
+        assertFalse(child(ambr.children(), GxHandler.APN_AGGREGATE_MAX_BITRATE_UL).mandatory());
+        assertFalse(child(ambr.children(), GxHandler.APN_AGGREGATE_MAX_BITRATE_DL).mandatory());
+    }
+
+    @Test
+    void reportParsesBearerTerminationInformation() {
+        List<DiameterAvp> typed = List.of(
+                DiameterAvp.enum32(GxHandler.EVENT_TRIGGER, GxHandler.VENDOR_3GPP, 13L, true),
+                DiameterAvp.grouped3gpp(GxHandler.CHARGING_RULE_REPORT, List.of(
+                        DiameterAvp.utf8(GxHandler.CHARGING_RULE_NAME, GxHandler.VENDOR_3GPP, "voice", true),
+                        DiameterAvp.enum32(GxHandler.PCC_RULE_STATUS, GxHandler.VENDOR_3GPP, 1L, true),
+                        DiameterAvp.enum32(GxHandler.RULE_FAILURE_CODE, GxHandler.VENDOR_3GPP, 10L, true),
+                        DiameterAvp.octets(GxHandler.RAN_NAS_RELEASE_CAUSE, GxHandler.VENDOR_3GPP,
+                                new byte[] {1, 2, 3}, false))),
+                DiameterAvp.octets(GxHandler.BEARER_IDENTIFIER, GxHandler.VENDOR_3GPP,
+                        new byte[] {6}, true),
+                DiameterAvp.enum32(GxHandler.BEARER_OPERATION, GxHandler.VENDOR_3GPP, 0L, true),
+                DiameterAvp.octets(GxHandler.USER_LOCATION_INFO, GxHandler.VENDOR_3GPP,
+                        new byte[] {(byte) 0x86, 1}, false),
+                DiameterAvp.octets(GxHandler.MS_TIMEZONE, GxHandler.VENDOR_3GPP,
+                        new byte[] {0, 8}, false));
+
+        GxHandler.GxReport report = GxHandler.GxReport.parse(Map.of(), typed);
+
+        assertEquals(List.of(13L), report.eventTriggers());
+        assertEquals(List.of("voice"), report.inactiveRuleNames());
+        assertEquals(6, report.bearerIdentifier());
+        assertEquals(0L, report.bearerOperation());
+        assertArrayEquals(new byte[] {(byte) 0x86, 1}, report.userLocationInfo());
+        assertArrayEquals(new byte[] {0, 8}, report.ueTimeZone());
+        assertEquals(1, report.ranNasReleaseCauses().size());
+        assertArrayEquals(new byte[] {1, 2, 3}, report.ranNasReleaseCauses().get(0));
+    }
+
+    /** §4.5.3: the CCA provisions the complete Event-Trigger set (M,V). */
+    @Test
+    void ccaStructuredProvisionsTheEventTriggerSubscription() {
+        GxHandler handler = new GxHandler(pcrfWith(List.of(PccRule.imsSignalQci5()))
+                .withEventTriggers(13L, 25L));
+
+        List<DiameterAvp> body = handler.ccaStructured(
+                new GxHandler.GxCcr("gx-1", "001010000000001", "ims", "10.65.0.2", 42L, "1", 1L),
+                new PccDecision(List.of(PccRule.imsSignalQci5()), null, QosProfile.pilotDefault()));
+
+        List<DiameterAvp> triggers = body.stream()
+                .filter(a -> a.code() == GxHandler.EVENT_TRIGGER).toList();
+        assertEquals(List.of(13L, 25L),
+                triggers.stream().map(DiameterAvp::asUnsigned32).toList());
+        assertTrue(triggers.stream().allMatch(DiameterAvp::mandatory), "Table 5.3.0.1: M,V");
     }
 
     private static DiameterAvp child(List<DiameterAvp> avps, int code) {

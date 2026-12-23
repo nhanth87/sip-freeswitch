@@ -112,6 +112,6 @@ class SipHaMonotonicCheckpointTest {
                 "10.0.0.2", 5060, "UDP", 7L,
                 "sip:alice@ims.lab", "ua-from", "sip:bob@ims.lab", "scscf-to",
                 "sip:alice@10.0.0.9:5060", "sip:1000@10.0.0.2:5060",
-                "INVITE", "sip:alice@ims.lab", "far-uac");
+                "INVITE", "sip:alice@ims.lab", "far-uac", null);
     }
 }

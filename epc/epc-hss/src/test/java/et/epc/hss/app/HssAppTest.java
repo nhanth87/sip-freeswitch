@@ -111,6 +111,7 @@ class HssAppTest {
                 "SbbType:HlrSbb",
                 "EventMapping:Ss7MapEvent.Service->HlrSbb",
                 "EventMapping:Ss7MapEvent.Dialog->HlrSbb",
+                "EventMapping:Ss7MapEvent.Error->HlrSbb",
                 "SbbType:UdmUeauSbb",
                 "EventMapping:HttpWebRequestEvent->UdmUeauSbb"), app.wired());
     }

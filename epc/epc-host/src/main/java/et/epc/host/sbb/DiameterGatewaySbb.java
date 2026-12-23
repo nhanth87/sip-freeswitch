@@ -42,12 +42,12 @@ public abstract class DiameterGatewaySbb extends CmpBackedSbb implements SleeEve
     private volatile PcrfPort pcrf;
 
     /**
-     * Outbound-answer completion seam (Gx CCA etc.). Answers to our own
-     * {@code SendDiameterRequest} arrive as {@link DiameterAnswerEvent}; the
-     * Gx wire client completes its pending CCR here. Null = drop.
+     * Outbound-answer completion seam (Gx CCA/RAA and Rx RAA/ASA). Answers to our own
+     * {@code SendDiameterRequest} arrive as {@link DiameterAnswerEvent}; the host
+     * routes each answer to the procedure that owns its application and command.
      */
     private volatile Consumer<DiameterAnswerEvent> answerSink;
-    /** Tx-timer expiry of our own requests (Gx CCR) — the requester's procedure finishes on it. */
+    /** Tx-timer expiry of our own Gx/Rx requests, routed to their owning procedure. */
     private volatile Consumer<com.microjainslee.ra.diameter.events.DiameterTimeoutEvent> timeoutSink;
 
     @InjectRa(name = "diameter-ra")
@@ -169,9 +169,13 @@ public abstract class DiameterGatewaySbb extends CmpBackedSbb implements SleeEve
             case 300 -> cx.uar(impiOrBlank(impi), impuOrBlank(impu));
             case 301 -> cx.sar(impiOrBlank(impi), impuOrBlank(impu),
                     avps.get(CxAvp.SERVER_NAME),
-                    assignmentType(avps.get(CxAvp.SERVER_ASSIGNMENT_TYPE)));
+                    number(avps.get(CxAvp.SERVER_ASSIGNMENT_TYPE), CxAvp.SAT_REGISTRATION));
             case 302 -> cx.lir(impuOrBlank(impu));
-            case 303 -> cx.mar(impiOrBlank(impi), impuOrBlank(impu));
+            case 303 -> {
+                byte[][] resync = CxService.resync(req.avpsStructured());
+                yield cx.mar(impiOrBlank(impi), impuOrBlank(impu),
+                        number(avps.get(CxAvp.SIP_NUMBER_AUTH_ITEMS), 1), resync[0], resync[1]);
+            }
             default -> CxResult.error(CxAvp.UNABLE_TO_COMPLY);
         };
         // TS 29.229 wire shape: Experimental-Result for UAA states / Cx errors, typed payload.
@@ -186,14 +190,11 @@ public abstract class DiameterGatewaySbb extends CmpBackedSbb implements SleeEve
         return (impu == null || impu.isBlank()) ? null : impu;
     }
 
-    private static int assignmentType(String sat) {
-        if (sat == null) {
-            return CxAvp.SAT_REGISTRATION;
-        }
+    private static int number(String value, int fallback) {
         try {
-            return Integer.parseInt(sat.trim());
+            return value == null ? fallback : Integer.parseInt(value.trim());
         } catch (NumberFormatException e) {
-            return CxAvp.SAT_REGISTRATION;
+            return fallback;
         }
     }
 

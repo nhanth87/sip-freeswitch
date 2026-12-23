@@ -1,9 +1,15 @@
 <configuration name="event_socket.conf" description="ESL">
   <settings>
+    <!-- W15: no ESL password in this public repo. freeswitch/docker/fs-render.sh renders
+         this file into the container from SF_ESL_PASSWORD at start (compose: the
+         fs-esl-render service must complete first). A file that still carries the
+         placeholder never starts FreeSWITCH (the render script refuses it). -->
     <param name="listen-ip" value="0.0.0.0"/>
     <param name="listen-port" value="8021"/>
-    <param name="password" value="ClueCon"/>
-    <!-- FS 1.10+ defaults to loopback-only when unset → rude-rejection from scscf. -->
+    <param name="password" value="@ESL_PASSWORD@"/>
+    <!-- ACL: esl_lab (acl.conf.xml) — S-CSCF on the docker/lab RFC1918 nets plus
+         container-local fs_cli loopback for the compose healthcheck. localnet.auto was
+         tried by W15 and rejects 127.0.0.1 on the wire; see acl.conf.xml. -->
     <param name="apply-inbound-acl" value="esl_lab"/>
   </settings>
 </configuration>

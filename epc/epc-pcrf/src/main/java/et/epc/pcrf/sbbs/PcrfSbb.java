@@ -11,11 +11,13 @@ import com.microjainslee.core.CmpBackedSbb;
 import com.microjainslee.ra.diameter.avp.DiameterAvp;
 import com.microjainslee.ra.diameter.command.SendDiameterAnswer;
 import com.microjainslee.ra.diameter.command.SendDiameterRequest;
+import com.microjainslee.ra.diameter.events.DiameterAnswerEvent;
 import com.microjainslee.ra.diameter.events.DiameterRequestEvent;
 import et.epc.pcrf.GxHandler;
 import et.epc.pcrf.PccDecision;
 import et.epc.pcrf.PccRule;
 import et.epc.pcrf.PcrfService;
+import et.epc.pcrf.RxAfSession;
 import et.epc.pcrf.RxHandler;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
@@ -92,6 +94,14 @@ public abstract class PcrfSbb extends CmpBackedSbb implements SleeEventHandler {
 
     @Override
     public void onEvent(SleeEvent event, ActivityContextInterface aci) {
+        if (event instanceof DiameterAnswerEvent answer) {
+            onAnswer(answer);
+            return;
+        }
+        if (event instanceof com.microjainslee.ra.diameter.events.DiameterTimeoutEvent timeout) {
+            onTimeout(timeout);
+            return;
+        }
         if (!(event instanceof DiameterRequestEvent req)) {
             return;
         }
@@ -100,6 +110,61 @@ public abstract class PcrfSbb extends CmpBackedSbb implements SleeEventHandler {
         if (port != null && answer != null) {
             port.sendCommand(answer);
         }
+    }
+
+    /**
+     * Gx RAA (or its Tx timeout) completing an Rx-initiated PCC push
+     * (TS 29.212 §5.6.5). Returns true when the event belonged to this PCRF.
+     */
+    public boolean onAnswer(DiameterAnswerEvent answer) {
+        if (answer != null && answer.applicationId() == RX
+                && answer.commandCode() == RX_RAR_CMD) {
+            RxHandler.RxPlan plan = rx.onRxRaa(answer);
+            if (plan != null && answer.resultCode() != SendDiameterAnswer.SUCCESS) {
+                LOG.warn("Rx failure-notification RAA result={} session={}",
+                        answer.resultCode(), answer.sessionId());
+            }
+            return emit(plan);
+        }
+        RxHandler.RxPlan plan = rx.onGxAnswer(answer);
+        return emit(plan);
+    }
+
+    public boolean onTimeout(com.microjainslee.ra.diameter.events.DiameterTimeoutEvent timeout) {
+        if (timeout != null && timeout.applicationId() == RX
+                && timeout.commandCode() == RX_RAR_CMD) {
+            RxHandler.RxPlan plan = rx.onRxRaaTimeout(timeout);
+            if (plan != null) {
+                LOG.warn("Rx failure-notification RAA timed out session={}", timeout.sessionId());
+            }
+            return emit(plan);
+        }
+        RxHandler.RxPlan plan = rx.onGxTimeout(timeout);
+        return emit(plan);
+    }
+
+    /** Sends the planned Gx RAR(s) and the deferred Rx answer, in that order. */
+    private boolean emit(RxHandler.RxPlan plan) {
+        if (plan == null) {
+            return false;
+        }
+        RaCommandPort port = diameterRa;
+        for (SendDiameterRequest request : plan.requests()) {
+            if (port != null) {
+                port.sendCommand(request);
+            } else {
+                LOG.warn("PcrfSbb dropped Gx RAR: diameter-ra not bound");
+            }
+        }
+        SendDiameterAnswer answer = plan.answer();
+        if (answer != null) {
+            if (port != null) {
+                port.sendCommand(answer);
+            } else {
+                LOG.warn("PcrfSbb dropped deferred Rx answer: diameter-ra not bound");
+            }
+        }
+        return true;
     }
 
     /**
@@ -130,9 +195,33 @@ public abstract class PcrfSbb extends CmpBackedSbb implements SleeEventHandler {
         if (req.commandCode() != GxHandler.CCR_CMD) {
             return unsupported(req, GX);
         }
-        GxHandler.GxCcr ccr = GxHandler.GxCcr.parse(enrichedAvps(req), req.avpsStructured(), req.sessionId());
+        GxHandler.GxCcr ccr;
+        try {
+            ccr = GxHandler.GxCcr.parse(enrichedAvps(req), req.avpsStructured(),
+                    req.sessionId(), req.originHost(), req.originRealm());
+        } catch (RuntimeException ex) {
+            // RFC 6733 §7 bullets (:4946-4948) + §7.1.5 (:5176-5180): a received AVP value the node cannot process is answered
+            // with DIAMETER_INVALID_AVP_VALUE; never leave the CCR unanswered.
+            LOG.warn("Gx CCR refused session={}: {}", req.sessionId(), ex.toString());
+            return SendDiameterAnswer.error(req.sessionId(), GX, req.commandCode(),
+                    req.hopByHopId(), req.endToEndId(), RxHandler.INVALID_AVP_VALUE);
+        }
+        // §4.5.6: a CCR-U reporting a bearer loss carries the affected PCC rules, the bearer and,
+        // when subscribed, the ULI / UE time zone / RAN-NAS cause. Log the report, never drop it.
+        GxHandler.GxReport report = GxHandler.GxReport.parse(enrichedAvps(req), req.avpsStructured());
+        if (!report.isEmpty()) {
+            LOG.info("Gx CCR session={} type={} triggers={} inactive-rules={} bearer={} operation={}"
+                            + " uli={} timeZone={} ranNasCauses={}", req.sessionId(), ccr.requestType(),
+                    report.eventTriggers(), report.inactiveRuleNames(), report.bearerIdentifier(),
+                    report.bearerOperation(), report.userLocationInfo() != null,
+                    report.ueTimeZone() != null, report.ranNasReleaseCauses().size());
+        }
         List<DiameterAvp> body = new java.util.ArrayList<>(GxHandler.ccaHead(ccr));
         if (GxHandler.REQ_TYPE_TERMINATION.equals(ccr.requestType())) {
+            // TS 29.214 §4.4.6.1: the IP-CAN session is gone, so abort every AF session on it.
+            for (RxAfSession af : pcrf.afSessionsForIpCan(req.sessionId())) {
+                fireAsr(af.afSessionId(), "0");
+            }
             pcrf.terminate(req.sessionId());
             return new SendDiameterAnswer(req.sessionId(), GX, req.commandCode(), SendDiameterAnswer.SUCCESS,
                     req.hopByHopId(), req.endToEndId(), Map.of(), body);
@@ -142,53 +231,35 @@ public abstract class PcrfSbb extends CmpBackedSbb implements SleeEventHandler {
                     req.hopByHopId(), req.endToEndId(), Map.of(), body);
         }
         PccDecision decision = pcrf.decide(ccr.imsi(), ccr.apn());
-        pcrf.persistDecision(req.sessionId(), ccr.imsi(), ccr.apn(), ccr.framedIp(), ccr.chargingId(), decision);
+        pcrf.persistDecision(ccr, decision);
         body.addAll(gx.ccaStructured(ccr, decision));
         return new SendDiameterAnswer(req.sessionId(), GX, req.commandCode(), SendDiameterAnswer.SUCCESS,
                 req.hopByHopId(), req.endToEndId(), Map.of(), body);
     }
 
     private SendDiameterAnswer rx(DiameterRequestEvent req) {
-        Map<Integer, String> out = switch (req.commandCode()) {
-            case RxHandler.AA_CMD -> rx.handleAar(safeAvps(req), req.sessionId());
-            case RxHandler.ST_CMD -> rx.handleStr(safeAvps(req), req.sessionId());
-            case RxHandler.RA_CMD -> rx.handleRar(safeAvps(req), req.sessionId());
+        RxHandler.RxPlan plan = switch (req.commandCode()) {
+            case RxHandler.AA_CMD -> rx.handleAar(req);
+            case RxHandler.ST_CMD -> rx.handleStr(req);
             default -> null;
         };
-        if (out == null) {
+        if (plan == null) {
             return unsupported(req, RX);
         }
-        List<DiameterAvp> structured = List.of();
-        if (req.commandCode() == RxHandler.AA_CMD) {
-            RxHandler.AfSession session = rx.session(req.sessionId());
-            if (session != null) {
-                structured = rx.aaaStructured(session);
+        RaCommandPort port = diameterRa;
+        for (SendDiameterRequest request : plan.requests()) {
+            if (port != null) {
+                port.sendCommand(request);
+            } else {
+                LOG.warn("PcrfSbb dropped Gx RAR: diameter-ra not bound");
             }
         }
-        return answer(req, RX, out, structured);
+        return plan.answer();
     }
 
     private SendDiameterAnswer unsupported(DiameterRequestEvent req, long applicationId) {
         return SendDiameterAnswer.error(req.sessionId(), applicationId, req.commandCode(),
                 req.hopByHopId(), req.endToEndId(), 3005L);
-    }
-
-    private static SendDiameterAnswer answer(DiameterRequestEvent req, long applicationId,
-                                            Map<Integer, String> avps,
-                                            List<DiameterAvp> structured) {
-        Map<Integer, String> a = avps == null ? Map.of() : avps;
-        long resultCode = SendDiameterAnswer.SUCCESS;
-        String rc = a.get(GxHandler.RESULT_CODE);
-        if (rc != null && !rc.isBlank()) {
-            try {
-                resultCode = Long.parseLong(rc.trim());
-            } catch (NumberFormatException ignore) {
-                // keep DIAMETER_SUCCESS
-            }
-        }
-        return new SendDiameterAnswer(req.sessionId(), applicationId, req.commandCode(),
-                resultCode, req.hopByHopId(), req.endToEndId(), a,
-                structured == null ? List.of() : List.copyOf(structured));
     }
 
     private static Map<Integer, String> safeAvps(DiameterRequestEvent req) {
@@ -352,8 +423,11 @@ public abstract class PcrfSbb extends CmpBackedSbb implements SleeEventHandler {
 
     /** Build a server-initiated Rx RAR (258) to the AF for the given AF session. */
     public SendDiameterRequest buildRxRar(String afSessionId) {
+        RxAfSession session = pcrf.afSession(afSessionId).orElse(null);
         return new SendDiameterRequest(afSessionId, RX, RX_RAR_CMD,
-                null, null, rx.buildRar(afSessionId), List.of());
+                session == null ? null : session.afOriginHost(),
+                session == null ? null : session.afOriginRealm(),
+                Map.of(), rx.rarStructured(session));
     }
 
     /** Fire the Rx RAR push to the AF when server-init is enabled. */
@@ -363,13 +437,30 @@ public abstract class PcrfSbb extends CmpBackedSbb implements SleeEventHandler {
 
     /** Build a server-initiated Rx Abort-Session-Request (ASR, 274) to the AF. */
     public SendDiameterRequest buildAsr(String afSessionId) {
+        return buildAsr(afSessionId, "1");
+    }
+
+    public SendDiameterRequest buildAsr(String afSessionId, String abortCause) {
+        RxAfSession session = pcrf.afSession(afSessionId).orElse(null);
+        long cause;
+        try {
+            cause = abortCause == null ? 0L : Long.parseLong(abortCause.trim());
+        } catch (NumberFormatException e) {
+            cause = 0L; // BEARER_RELEASED (TS 29.214 §5.3.1)
+        }
         return new SendDiameterRequest(afSessionId, RX, ASR_CMD,
-                null, null, rx.buildAsr(afSessionId, "1"), List.of());
+                session == null ? null : session.afOriginHost(),
+                session == null ? null : session.afOriginRealm(),
+                Map.of(), rx.asrStructured(cause));
     }
 
     /** Fire the Rx ASR push to the AF when server-init is enabled. */
     public void fireAsr(String afSessionId) {
-        sendServerInit(buildAsr(afSessionId));
+        fireAsr(afSessionId, "1");
+    }
+
+    public void fireAsr(String afSessionId, String abortCause) {
+        sendServerInit(buildAsr(afSessionId, abortCause));
     }
 
     /**

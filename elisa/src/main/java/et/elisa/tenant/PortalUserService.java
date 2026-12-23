@@ -19,7 +19,23 @@ public class PortalUserService {
 
     private static final Set<String> CREATABLE = Set.of("TENANT", "OPS");
 
+    /** One policy for every console password (the MVNO console already refused shorter ones). */
+    public static final int MIN_PASSWORD_LENGTH = 8;
+
     @Inject PasswordHasher hasher;
+
+    /**
+     * Refuse a password shorter than {@link #MIN_PASSWORD_LENGTH} characters.
+     * {@code users.html} mirrors the rule with {@code minlength}; the server is the gate.
+     */
+    public static void requirePolicy(String password) {
+        if (password == null || password.isBlank()
+                || password.trim().length() < MIN_PASSWORD_LENGTH) {
+            throw new WebApplicationException(
+                    "password must be at least " + MIN_PASSWORD_LENGTH + " characters",
+                    Response.Status.BAD_REQUEST);
+        }
+    }
 
     public List<SfPortalUser> listAll() {
         return SfPortalUser.listAll();
@@ -38,6 +54,7 @@ public class PortalUserService {
         if (username == null || username.isBlank() || password == null || password.isBlank()) {
             throw new WebApplicationException("username/password required", Response.Status.BAD_REQUEST);
         }
+        requirePolicy(password);
         String r = role == null ? "TENANT" : role.trim().toUpperCase(Locale.ROOT);
         if (!CREATABLE.contains(r)) {
             throw new WebApplicationException("role must be TENANT or OPS", Response.Status.BAD_REQUEST);

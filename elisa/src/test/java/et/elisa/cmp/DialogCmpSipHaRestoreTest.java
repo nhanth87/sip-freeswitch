@@ -43,7 +43,7 @@ class DialogCmpSipHaRestoreTest {
                 "10.0.0.2", 5060, "UDP", 1L,
                 "sip:alice@lab", "ua-from", "sip:bob@lab", "scscf-to",
                 "sip:alice@10.0.0.9:5060", "sip:1000@10.0.0.2:5060",
-                "INVITE", "sip:alice@lab", "far-uac"), () -> "cid-ha");
+                "INVITE", "sip:alice@lab", "far-uac", null), () -> "cid-ha");
         cmp.setSipHaEnricher(live::exportPortable);
 
         long now = Instant.now().toEpochMilli();

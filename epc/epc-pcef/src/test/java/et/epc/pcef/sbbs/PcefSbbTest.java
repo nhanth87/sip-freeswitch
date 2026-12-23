@@ -71,6 +71,7 @@ class PcefSbbTest {
 
     @Test
     void gxRarIsAcknowledgedWithSuccessfulRaa() {
+        pcef.startGxSession("sess-1", IMSI, "internet", null, 1L, 5);
         sbb.onEvent(new DiameterRequestEvent("sess-1", PcefSbb.GX_APP_ID, PcefSbb.RAR_CMD,
                 11L, 22L, "o", "r", "d", "r", Map.of()), null);
 
@@ -78,6 +79,15 @@ class PcefSbbTest {
         assertEquals(PcefSbb.GX_APP_ID, ans.applicationId());
         assertEquals(PcefSbb.RAR_CMD, ans.commandCode());
         assertEquals(SendDiameterAnswer.SUCCESS, ans.resultCode());
+    }
+
+    /** TS 29.212 §4.5.33 :3667: a RAR for a session this node does not know is answered 5002. */
+    @Test
+    void gxRarForAnUnknownSessionAnswersUnknownSession() {
+        sbb.onEvent(new DiameterRequestEvent("sess-unknown", PcefSbb.GX_APP_ID, PcefSbb.RAR_CMD,
+                11L, 22L, "o", "r", "d", "r", Map.of()), null);
+
+        assertEquals(PcefSbb.UNKNOWN_SESSION, lastDiameter().resultCode());
     }
 
     @Test
@@ -99,6 +109,7 @@ class PcefSbbTest {
     @Test
     void gxRarConsumesStructuredRuleInstallAndRemove() {
         ChargingId id = sbb.openSession(IMSI, "internet", PcefService.Product.POSTPAID);
+        pcef.startGxSession("sess-rar-1", IMSI, "internet", null, id.value(), 5);
 
         List<DiameterAvp> install = List.of(DiameterAvp.grouped3gpp(1001, List.of(
                 DiameterAvp.grouped3gpp(1003, List.of(
@@ -113,7 +124,7 @@ class PcefSbbTest {
 
         List<DiameterAvp> remove = List.of(DiameterAvp.grouped3gpp(1002, List.of(
                 DiameterAvp.utf8(1005, "ims-voice-qci1"))));
-        sbb.onEvent(new DiameterRequestEvent("sess-rar-2", PcefSbb.GX_APP_ID, PcefSbb.RAR_CMD,
+        sbb.onEvent(new DiameterRequestEvent("sess-rar-1", PcefSbb.GX_APP_ID, PcefSbb.RAR_CMD,
                 11L, 22L, "o", "r", "d", "r", Map.of(), remove), null);
 
         assertTrue(pcef.rulesFor(id.value()).isEmpty());
@@ -207,6 +218,51 @@ class PcefSbbTest {
         ChargingId id = sbb.openSession(IMSI, "internet", PcefService.Product.POSTPAID);
         SendDiameterRequest req = sbb.buildCcrInitial(id, 1L);
         assertEquals(id.value(), Long.parseLong(req.sessionId().substring("gy-".length())));
+    }
+
+    /** The RAR's decision reaches the bearer-plane listener with the updated Gx session. */
+    @Test
+    void gxRarNotifiesTheBearerListener() {
+        et.epc.pcef.GxSession session = pcef.startGxSession("sess-listener",
+                IMSI, "internet", null, 21L, 5);
+        List<et.epc.pcef.GxPolicy> seen = new ArrayList<>();
+        pcef.addGxPolicyListener((s, policy) -> seen.add(policy));
+
+        List<DiameterAvp> install = List.of(DiameterAvp.grouped3gpp(1001, List.of(
+                DiameterAvp.grouped3gpp(1003, List.of(DiameterAvp.utf8(1005, "rule-x"))))));
+        sbb.onEvent(new DiameterRequestEvent("sess-listener", PcefSbb.GX_APP_ID, PcefSbb.RAR_CMD,
+                11L, 22L, "o", "r", "d", "r", Map.of(), install), null);
+
+        assertEquals(1, seen.size());
+        assertEquals(List.of("rule-x"), session.installedRules());
+    }
+
+    /** TS 29.212 §4.5.9: a RAR Session-Release-Cause is carried to the bearer-plane owner. */
+    @Test
+    void gxRarSessionReleaseCauseReachesTheListener() {
+        pcef.startGxSession("sess-release", IMSI, "internet", null, 22L, 5);
+        List<et.epc.pcef.GxPolicy> seen = new ArrayList<>();
+        pcef.addGxPolicyListener((s, policy) -> seen.add(policy));
+
+        sbb.onEvent(new DiameterRequestEvent("sess-release", PcefSbb.GX_APP_ID, PcefSbb.RAR_CMD,
+                11L, 22L, "o", "r", "d", "r", Map.of(),
+                List.of(DiameterAvp.enum32(1045, 10415L, 1L, true))), null);
+
+        assertEquals(1, seen.size());
+        assertEquals(1, seen.get(0).sessionReleaseCause());
+    }
+
+    /** RFC 6733 §7.1.5: a RAR whose rule definition has no name is answered 5005, not dropped. */
+    @Test
+    void gxRarWithADefinitionWithoutNameAnswersInvalidAvpValue() {
+        pcef.startGxSession("sess-bad", IMSI, "internet", null, 31L, 5);
+        List<DiameterAvp> install = List.of(DiameterAvp.grouped3gpp(1001, List.of(
+                DiameterAvp.grouped3gpp(1003, List.of()))));
+
+        sbb.onEvent(new DiameterRequestEvent("sess-bad", PcefSbb.GX_APP_ID, PcefSbb.RAR_CMD,
+                11L, 22L, "o", "r", "d", "r", Map.of(), install), null);
+
+        assertEquals(PcefSbb.INVALID_AVP_VALUE, lastDiameter().resultCode());
     }
 
     private static DiameterAvp child(List<DiameterAvp> avps, int code) {

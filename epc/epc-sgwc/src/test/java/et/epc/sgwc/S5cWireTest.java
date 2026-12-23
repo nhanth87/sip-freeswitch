@@ -46,7 +46,7 @@ class S5cWireTest {
         List<Gtpv2Ie> bearer = GtpcShapes.firstBearer(decoded);
         Fteid s5u = GtpcShapes.bearerFteid(bearer, GtpcShapes.IF_S5U_SGW);
         assertEquals(0x2222, s5u.teid());
-        assertEquals(5, GtpcShapes.ebi(decoded, 0));
+        assertEquals(5, GtpcShapes.ebi(decoded));
         assertNotNull(GtpcShapes.bearerIe(bearer, GtpcShapes.BEARER_QOS));
     }
 
@@ -59,7 +59,7 @@ class S5cWireTest {
         Gtpv2Message rsp = new Gtpv2Message(Gtpv2MessageType.CREATE_SESSION_RESPONSE, 0, 7, (byte) 1,
                 List.of(
                         Gtpv2Ies.causeAccepted(),
-                        new Gtpv2Ie(Gtpv2Ie.FTEID, 0, Gtpv2Ies.encodeFteid(
+                        new Gtpv2Ie(Gtpv2Ie.FTEID, 1, Gtpv2Ies.encodeFteid(
                                 new GtpFteid(0x7777, pgwS5c, 7))),
                         new Gtpv2Ie(Gtpv2Ie.PDN_ADDRESS, 0, Gtpv2Ies.encodePaa(ue)),
                         new Gtpv2Ie(Gtpv2Ie.BEARER_CONTEXT, 0, Gtpv2Ies.encodeBearerContext(

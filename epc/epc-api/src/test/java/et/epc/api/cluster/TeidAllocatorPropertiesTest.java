@@ -41,12 +41,43 @@ class TeidAllocatorPropertiesTest {
     }
 
     @Test
-    void sequentialWithinNode() throws Exception {
+    void lowerBitsComeFromTheRandomSourceNotACounter() throws Exception {
         InetAddress ip = InetAddress.getByName("192.0.2.9");
-        TeidAllocator a = new TeidAllocator(1);
-        int first = a.allocate(ip, 0).teid();
-        int second = a.allocate(ip, 0).teid();
-        assertEquals(first + 1, second);
+        TeidAllocator a = new TeidAllocator(3, 8, new FixedRandom(0x123456, 0x00abcdef));
+        assertEquals(0x0312_3456, a.allocate(ip, 0).teid());
+        assertEquals(0x03ab_cdef, a.allocate(ip, 0).teid());
+    }
+
+    @Test
+    void repeatedRandomDrawIsSkipped() throws Exception {
+        InetAddress ip = InetAddress.getByName("192.0.2.9");
+        TeidAllocator a = new TeidAllocator(3, 8, new FixedRandom(0x111111, 0x111111, 0x222222));
+        assertEquals(0x0311_1111, a.allocate(ip, 0).teid());
+        assertEquals(0x0322_2222, a.allocate(ip, 0).teid(), "an issued TEID is never handed out twice");
+    }
+
+    @Test
+    void quarantinedTeidIsNotReissued() throws Exception {
+        InetAddress ip = InetAddress.getByName("192.0.2.9");
+        TeidAllocator a = new TeidAllocator(3, 8, new FixedRandom(0x333333, 0x333333, 0x444444));
+        Fteid first = a.allocate(ip, 0);
+        a.release(first.teid());
+        assertEquals(0x0344_4444, a.allocate(ip, 0).teid());
+    }
+
+    /** Deterministic stand-in for SecureRandom: the low 24 bits are the drawn value. */
+    private static final class FixedRandom extends java.util.Random {
+        private final int[] values;
+        private int next;
+
+        FixedRandom(int... values) {
+            this.values = values;
+        }
+
+        @Override
+        public int nextInt() {
+            return values[next++ % values.length];
+        }
     }
 
     @Test

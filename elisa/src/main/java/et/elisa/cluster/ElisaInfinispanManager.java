@@ -95,7 +95,7 @@ public class ElisaInfinispanManager {
         defineCache(CACHE_CALL_SESSIONS, 200_000);
         defineCache(CACHE_REG_HOME, 200_000);
         defineCache(CACHE_DIALOG_OWNERS, 200_000);
-        LOG.info("ElisaInfinispanManager ready cluster=%s mode=%s ttl=%ds caches=[%s,%s,%s,%s]",
+        LOG.info("ElisaInfinispanManager ready cluster={} mode={} ttl={}s caches=[{},{},{},{}]",
                 dist ? clusterName : "(local)",
                 dist ? "DIST_SYNC" : "LOCAL",
                 ttlSeconds,

@@ -2,6 +2,7 @@
 # FreeSWITCH is mandatory — elisa depends_on freeswitch. Soft-fail ESL ≠ omit FS.
 # N–N overlay: docker-compose.services.yml (+ profiles services / nn) — see docs/agents/docker-lab.md
 #
+#   tools/gen-lab-secrets.sh      # once: git-ignored .env (compose reads it automatically)
 #   ./tools/build-all.sh && docker compose up -d --build
 
 services:
@@ -10,7 +11,9 @@ services:
     environment:
       POSTGRES_DB: elisa
       POSTGRES_USER: elisa
-      POSTGRES_PASSWORD: elisa
+      # W15: no default credentials — generate the git-ignored .env first:
+      #   tools/gen-lab-secrets.sh && docker compose up -d --build
+      POSTGRES_PASSWORD: ${SF_DB_PASSWORD:?run tools/gen-lab-secrets.sh}
     volumes: [sf-postgres:/var/lib/postgresql/data]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U elisa -d elisa"]
@@ -22,6 +25,10 @@ services:
 
   # TURN/STUN for media — UAs must use relay when sf.media.require-turn=true
   # RTP/TURN bypass nginx (N4). Shared by all FS / UEs (1-node and N–N).
+  # W15: the TURN credential is generated into .env, shared with the elisa service below.
+  # S17: Elisa issues coturn REST credentials (username=<expiry>:<client>,
+  # credential=base64(HMAC-SHA1(secret, username))), so coturn validates them with
+  # --use-auth-secret against the SAME secret; a static --user list would 401 them.
   coturn:
     image: coturn/coturn:4.6.2
     command:
@@ -30,7 +37,8 @@ services:
       - --listening-port=3478
       - --fingerprint
       - --lt-cred-mech
-      - --user=elisa:elisaturn
+      - --use-auth-secret
+      - --static-auth-secret=${SF_MEDIA_TURN_CREDENTIAL:?run tools/gen-lab-secrets.sh}
       - --realm=sip-freeswitch.lab
       - --no-cli
       - --no-tls
@@ -48,25 +56,42 @@ services:
       start_period: 5s
     networks: [sf-net]
 
+  # W15: throwaway render of the FreeSWITCH ESL password from the environment —
+  # no password lives in the public repo (freeswitch/docker/fs-render.sh).
+  fs-esl-render:
+    image: safarov/freeswitch:latest
+    entrypoint: ["/bin/sh", "/fs-boot/fs-render.sh"]
+    command: []
+    environment:
+      SF_ESL_PASSWORD: ${SF_ESL_PASSWORD:?run tools/gen-lab-secrets.sh}
+    volumes:
+      - ./freeswitch/docker/fs-render.sh:/fs-boot/fs-render.sh:ro
+      - ./freeswitch/conf/autoload_configs/event_socket.conf.xml:/fs-overlays/event_socket.conf.xml:ro
+      - ./freeswitch/conf/autoload_configs/acl.conf.xml:/fs-overlays/acl.conf.xml:ro
+      # 1-node lab: xml_curl → elisa:8088 (services overlay remaps to scscf)
+      - ./freeswitch/conf/autoload_configs/xml_curl.conf.xml:/fs-overlays/xml_curl.conf.xml:ro
+      - fs-esl-conf:/fs-out
+
   freeswitch:
     # Essential MRF/AS — never omit from full voice lab; elisa depends_on this service.
     image: safarov/freeswitch:latest
     depends_on:
       coturn:
         condition: service_started
+      fs-esl-render:
+        condition: service_completed_successfully
     volumes:
-      - ./freeswitch/conf/autoload_configs/event_socket.conf.xml:/etc/freeswitch/autoload_configs/event_socket.conf.xml:ro
-      - ./freeswitch/conf/autoload_configs/acl.conf.xml:/etc/freeswitch/autoload_configs/acl.conf.xml:ro
-      # 1-node lab: xml_curl → elisa:8088 (services overlay remaps to scscf)
-      - ./freeswitch/conf/autoload_configs/xml_curl.conf.xml:/etc/freeswitch/autoload_configs/xml_curl.conf.xml:ro
+      # Rendered tree (vanilla autoload_configs + overlays + ESL password) and .fs_cli_conf.
+      - fs-esl-conf:/etc/freeswitch/autoload_configs:ro
+      - fs-esl-conf:/root
       - ./freeswitch/conf/sip_profiles/external.xml:/etc/freeswitch/sip_profiles/external.xml:ro
       # Vanilla internal also binds :5060 — whichever profile starts first wins; internal has auth-calls
       # (407 to the S-CSCF) and a STUN ext-ip. Elisa trunks only on external (docs/freeswitch/conf.md).
       - ./freeswitch/conf/sip_profiles/disabled.xml:/etc/freeswitch/sip_profiles/internal.xml:ro
       - ./freeswitch/conf/sip_profiles/disabled.xml:/etc/freeswitch/sip_profiles/internal-ipv6.xml:ro
       - ./freeswitch/conf/sip_profiles/disabled.xml:/etc/freeswitch/sip_profiles/external-ipv6.xml:ro
-    # ESL + RTP published; SIP trunk stays on sf-net (Elisa→FS). ESL password = ClueCon.
-    ports: ["5062:5060/udp", "5062:5060/tcp", "8021:8021", "16384-16484:16384-16484/udp"]
+    # ESL stays on sf-net only (W15: no host publish; apply-inbound-acl = this node's own subnet).
+    ports: ["5062:5060/udp", "5062:5060/tcp", "16384-16484:16384-16484/udp"]
     expose: ["5060", "8021"]
     healthcheck:
       test: ["CMD-SHELL", "fs_cli -x status 2>/dev/null | grep -q UP || (command -v nc >/dev/null && nc -z 127.0.0.1 8021)"]
@@ -88,11 +113,12 @@ services:
     environment:
       SF_JDBC_URL: jdbc:postgresql://postgres:5432/elisa
       SF_DB_USER: elisa
-      SF_DB_PASSWORD: elisa
-      # ESL → FreeSWITCH (soft-fail: eslLive=false until FS ESL up; password matches event_socket.conf.xml)
+      SF_DB_PASSWORD: ${SF_DB_PASSWORD:?run tools/gen-lab-secrets.sh}
+      # ESL → FreeSWITCH (soft-fail: eslLive=false until FS ESL up; both sides read the
+      # same generated SF_ESL_PASSWORD — the fs-esl-render service writes it into FS).
       SF_ESL_HOST: freeswitch
       SF_ESL_PORT: "8021"
-      SF_ESL_PASSWORD: ClueCon
+      SF_ESL_PASSWORD: ${SF_ESL_PASSWORD:?run tools/gen-lab-secrets.sh}
       SF_TRUNK_FREESWITCH_URI: sip:1000@freeswitch:5060
       SF_HTML_DIR: /html
       SF_CLUSTER_NODE_ID: elisa-1
@@ -104,7 +130,7 @@ services:
       SF_MEDIA_ICE_REQUIRED: "true"
       SF_MEDIA_TURN_URI: turn:coturn:3478
       SF_MEDIA_TURN_USERNAME: elisa
-      SF_MEDIA_TURN_CREDENTIAL: elisaturn
+      SF_MEDIA_TURN_CREDENTIAL: ${SF_MEDIA_TURN_CREDENTIAL:?run tools/gen-lab-secrets.sh}
       SF_MEDIA_STUN_URI: stun:coturn:3478
       SIP_RA_ICE_ENABLED: "true"
       SIP_RA_STUN_SERVER: coturn
@@ -113,16 +139,20 @@ services:
       SF_IMS_PCSCF_URI: sip:pcscf.ims.lab:5060
       SF_IMS_ICSCF_URI: sip:pcscf.ims.lab:5060
       SF_IMS_SCSCF_URI: sip:pcscf.ims.lab:5060
-      SF_ADMIN_DEV_LOGIN: "true"
-      # Lab secrets (prod profile fails closed without these)
-      SF_ADMIN_API_KEY: sf-admin
-      SF_ADMIN_SESSION_HMAC_SECRET: change-me-sf-lab
-      SF_ADMIN_BOOTSTRAP_PASSWORD: admin
+      # W15: generated secrets (.env from tools/gen-lab-secrets.sh) — missing values stop
+      # the node at start naming the setting (et.elisa.bootstrap.StartupSecrets).
+      SF_ADMIN_API_KEY: ${SF_ADMIN_API_KEY:?run tools/gen-lab-secrets.sh}
+      SF_ADMIN_SESSION_HMAC_SECRET: ${SF_ADMIN_SESSION_HMAC_SECRET:?run tools/gen-lab-secrets.sh}
+      SF_ADMIN_BOOTSTRAP_PASSWORD: ${SF_ADMIN_BOOTSTRAP_PASSWORD:?run tools/gen-lab-secrets.sh}
+      SF_IMS_SECRET_KEK_HEX: ${SF_IMS_SECRET_KEK_HEX:?run tools/gen-lab-secrets.sh}
       JAVA_TOOL_OPTIONS: "-Djava.net.preferIPv4Stack=true"
-      SF_FS_CONF_DIR: /html
+      # S12: the FS conf tree FS reads (mounted below), not the HTML dir
+      SF_FS_CONF_DIR: /fs-conf
       SF_IMS_ISC_AS: sip:1000@freeswitch:5060
+      SF_IMS_HSS_MODE: embedded  # single box with HSS-lite; the product talks Cx to epc-hss
     volumes:
       - ./app/html:/html:ro
+      - ./freeswitch/conf:/fs-conf
     # SIP + admin only on sf-net; public edge is nginx (N1)
     expose:
       - "8088"
@@ -142,4 +172,6 @@ services:
     networks: [sf-net]
 
 networks: {sf-net: {}}
-volumes: {sf-postgres: {}}
+volumes:
+  sf-postgres: {}
+  fs-esl-conf: {}

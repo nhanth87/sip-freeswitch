@@ -73,7 +73,7 @@ public final class HssMain {
 
         HssBootstrap.Services svc = HssBootstrap.wire(homePlmn,
                 jdbcUrl == null || jdbcUrl.isBlank() ? null : jdbcUrl, user, password, kek, allowlist,
-                links.sbi().allowedServingPlmns());
+                links.sbi().allowedServingPlmns(), links.ss7().hlrNumber());
 
         MicroSleeContainer container = new MicroSleeContainer(MicroSleeConfiguration.builder()
                 .eventRouterBufferSize(4096)

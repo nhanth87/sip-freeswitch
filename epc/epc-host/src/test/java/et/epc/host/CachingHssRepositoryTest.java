@@ -1,6 +1,7 @@
 package et.epc.host;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import et.epc.api.ApnConfig;
@@ -98,5 +99,17 @@ class CachingHssRepositoryTest {
         // Warm populated the cache at boot, so find() serves the warm snapshot (stale)
         // instead of issuing a per-request Postgres read through the delegate.
         assertEquals(null, cached.find(IMSI).orElseThrow().servingMmeHost());
+    }
+
+    @Test
+    void setEnabledDelegatesAndInvalidatesTheSnapshot() {
+        HeapHssRepository delegate = heap();
+        CachingHssRepository cached = new CachingHssRepository(delegate, cache());
+        assertTrue(cached.find(IMSI).orElseThrow().profile().enabled(), "cached first");
+
+        cached.setEnabled(IMSI, false);
+        assertFalse(cached.find(IMSI).orElseThrow().profile().enabled(),
+                "invalidation makes the next read see the disabled row");
+        assertFalse(delegate.find(IMSI).orElseThrow().profile().enabled());
     }
 }

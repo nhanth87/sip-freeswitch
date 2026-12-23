@@ -21,6 +21,7 @@ import et.epc.api.cluster.HeapSessionStore;
 import et.epc.api.cluster.JdbcDurableSink;
 import et.epc.api.cluster.SessionCheckpoint;
 import et.epc.api.cluster.SessionStore;
+import et.epc.api.link.PeerLink;
 import com.microjainslee.ra.gtpv2c.Gtpv2RaEndpoint;
 import com.microjainslee.ra.gtpv2c.event.GtpEchoEvent;
 import com.microjainslee.ra.gtpv2c.event.GtpProcedureTimeoutEvent;
@@ -42,11 +43,13 @@ import com.microjainslee.ra.pfcp.PfcpRaEndpoint;
 import com.microjainslee.ra.pfcp.event.PfcpAssociationEvent;
 import com.microjainslee.ra.pfcp.event.PfcpHeartbeatEvent;
 import com.microjainslee.ra.pfcp.event.PfcpMessageEvent;
+import et.epc.pcrf.HeapPccCache;
 import et.epc.pcrf.JdbcPolicyRepository;
 import et.epc.pcrf.PccCache;
 import et.epc.pcrf.PccRule;
 import et.epc.pcrf.PcrfService;
 import et.epc.pcrf.sbbs.PcrfSbb;
+import et.epc.pcef.sbbs.PcefSbb;
 import et.epc.pgwc.GxWireConfig;
 import et.epc.pgwc.Ipam;
 import et.epc.pgwc.PgwControl;
@@ -54,18 +57,20 @@ import et.epc.pgwc.WirePcrfClient;
 import et.epc.profile.EpcProfiles;
 import et.epc.sgwc.SgwControl;
 import et.epc.up.linux.HeapUrrDatastore;
-import et.epc.up.linux.LinuxGtpAgent;
-import et.epc.up.linux.NftUrrSampler;
+import et.epc.up.linux.LinuxUrrRegistry;
 import et.epc.up.linux.PfcpReportSink;
-import et.epc.up.linux.ProcessRunner;
 import et.epc.up.linux.ReportSink;
+import et.epc.up.linux.UpdClient;
+import et.epc.up.linux.UpdStatsSampler;
+import et.epc.up.linux.UpfN4Service;
+import et.epc.up.linux.UpfSessionTable;
 import et.epc.up.linux.UrrCounterSampler;
 import et.epc.up.linux.UrrDatastore;
-import et.epc.up.linux.UrrIpIndex;
 import et.epc.up.linux.UrrPoller;
 import et.epc.up.linux.app.UpfApp;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -92,6 +97,7 @@ public final class EpcBootstrap {
 
     private final EpcRoles roles;
     private final EpcClusterConfig cluster;
+    private final ReadinessGate readiness = new ReadinessGate();
     private final List<String> wired = new ArrayList<>();
     private Gtpv2RaEndpoint gtp;
     private PfcpRaEndpoint pfcp;
@@ -105,7 +111,8 @@ public final class EpcBootstrap {
     private PgwControl pgw;
     private DataSource dataSource;
     private EpcInfinispanManager ispn;
-    private String kekHex = "000102030405060708090a0b0c0d0e0f";
+    /** HSS/AuC secret KEK (32 hex chars) from EPC_KEK_HEX; no default (JdbcSecretStore refuses). */
+    private String kekHex;
     private DiameterSeam diameterSeam = DiameterSeam.DEFAULT;
     private String scscfUri = CxService.DEFAULT_SCSCF;
     private ExecutorService durableExecutor;
@@ -124,18 +131,22 @@ public final class EpcBootstrap {
     private boolean s5cWire;
     private String s5cPgwcPeerHost = "127.0.0.1";
     private int s5cPgwcPeerPort = 2123;
+    /** SGW-U / PGW-U addresses advertised in user-plane F-TEIDs; null = control address (combined only). */
+    private InetAddress sgwuUserAddress;
+    private InetAddress pgwuUserAddress;
+    private long urrVolumeThresholdBytes = PgwControl.DEFAULT_URR_VOLUME_THRESHOLD_BYTES;
+    private int urrTimeThresholdSeconds = PgwControl.DEFAULT_URR_TIME_THRESHOLD_SECONDS;
+    private long pfcpTimeoutMs = PgwControl.DEFAULT_PFCP_TIMEOUT_MS;
 
-    // UP role (epc-up-linux) wiring: URR charging loop + QER gate. Defaults mirror
-    // the product config (epc.up.*): URR poll on, QER off until explicitly enabled.
+    // UP role (epc-up-linux) wiring: epc-upd daemon link + URR charging loop. Defaults mirror
+    // the product config (epc.up.*): URR poll on.
     private String upUrrMode = "off";
     private long upUrrPollMs = 60_000L;
     private long upUrrBaselinePersistMs = 300_000L;
-    private boolean upQerEnabled;
-    private InetSocketAddress upCpPeer = new InetSocketAddress("127.0.0.1", 8805);
+    private String updSock = UpdClient.DEFAULT_SOCKET.toString();
     private InetAddress planeLocal;
     private InetSocketAddress upPeer = new InetSocketAddress("127.0.0.1", 8805);
-    private LinuxGtpAgent upAgent;
-    private UrrIpIndex upIpIndex;
+    private UpfN4Service upN4;
     private UrrPoller urrPoller;
 
     public EpcBootstrap(EpcRoles roles, EpcClusterConfig cluster) {
@@ -156,11 +167,10 @@ public final class EpcBootstrap {
     }
 
     /**
-     * UP role knobs (epc.up.*): URR mode {@code poll|off}, poll cadence, baseline
-     * persist cadence, QER gate, and the CP peer addressed by Session Reports.
+     * UP role knobs (epc.up.*): URR mode {@code poll|off}, poll cadence and baseline persist
+     * cadence.
      */
-    public EpcBootstrap withUp(String urrMode, long pollMs, long persistMs,
-                               boolean qerEnabled, InetSocketAddress cpPeer) {
+    public EpcBootstrap withUp(String urrMode, long pollMs, long persistMs) {
         if (urrMode != null && !urrMode.isBlank()) {
             this.upUrrMode = urrMode.trim();
         }
@@ -170,9 +180,13 @@ public final class EpcBootstrap {
         if (persistMs >= 0) {
             this.upUrrBaselinePersistMs = persistMs;
         }
-        this.upQerEnabled = qerEnabled;
-        if (cpPeer != null) {
-            this.upCpPeer = cpPeer;
+        return this;
+    }
+
+    /** epc.upd.sock: Unix socket of the epc-upd user-plane daemon. */
+    public EpcBootstrap withUpdSock(String socket) {
+        if (socket != null && !socket.isBlank()) {
+            this.updSock = socket.trim();
         }
         return this;
     }
@@ -187,6 +201,38 @@ public final class EpcBootstrap {
         }
         if (up != null) {
             this.upPeer = up;
+        }
+        return this;
+    }
+
+    /**
+     * User-plane addresses advertised in F-TEIDs (S1-U/S5-U SGW, S5-U PGW):
+     * the SGW-U / PGW-U addresses, distinct from the control-plane address in
+     * split deployments. Either may be null on a combined (non-split) node,
+     * where the control address is used; a split SGW-C / PGW-C without its
+     * value fails {@link #buildPlane()} fast instead of advertising itself.
+     */
+    public EpcBootstrap withUserAddresses(InetAddress sgwuUser, InetAddress pgwuUser) {
+        this.sgwuUserAddress = sgwuUser;
+        this.pgwuUserAddress = pgwuUser;
+        return this;
+    }
+
+    /** PGW-U URR thresholds (TS 29.244 §5.2.4): volume threshold and periodic interval. */
+    public EpcBootstrap withUrr(long volumeThresholdBytes, int timeThresholdSeconds) {
+        if (volumeThresholdBytes >= 0) {
+            this.urrVolumeThresholdBytes = volumeThresholdBytes;
+        }
+        if (timeThresholdSeconds >= 0) {
+            this.urrTimeThresholdSeconds = timeThresholdSeconds;
+        }
+        return this;
+    }
+
+    /** PFCP response timer for the Sxa/Sxb establishment and modification phases. */
+    public EpcBootstrap withPfcpTimeout(long timeoutMs) {
+        if (timeoutMs > 0) {
+            this.pfcpTimeoutMs = timeoutMs;
         }
         return this;
     }
@@ -297,12 +343,17 @@ public final class EpcBootstrap {
                 ispn.clusterName(), ispn.nodeId());
     }
 
-    /** Start the URR poller once (mode=poll + UP role); safe to call on both boot paths. */
+    /** Start the URR poller and the epc-upd service once (UP role); safe on both boot paths. */
     private void startUpPoller(String path) {
         if (urrPoller != null && !urrPoller.running()) {
             urrPoller.start();
             LOG.info("epc-host URR poller started mode={} interval={}ms path={}",
                     upUrrMode, upUrrPollMs, path);
+        }
+        UpfN4Service service = upN4;
+        if (service != null && !service.started()) {
+            service.start();
+            LOG.info("epc-host UP/epc-upd service started sock={} path={}", updSock, path);
         }
     }
 
@@ -326,13 +377,26 @@ public final class EpcBootstrap {
             LOG.warn("APN Profile seed skipped: {}", e.toString());
         }
         if (roles.wireDiameter()) {
-            PcrfService service = (pcrfService != null)
-                    ? pcrfService
-                    : PcrfService.withHeapPolicy();
-            PcrfSbb.$Concrete pcrfSbb = new PcrfSbb.$Concrete(service);
-            this.pcrfSbb = pcrfSbb;
+            PcrfSbb.$Concrete pcrfDelegate = null;
+            if (roles.wirePcrf()) {
+                PcrfService service = (pcrfService != null)
+                        ? pcrfService
+                        : PcrfService.withHeapPolicy();
+                pcrfDelegate = new PcrfSbb.$Concrete(service);
+                this.pcrfSbb = pcrfDelegate;
+            }
+            PcefSbb.$Concrete pcefDelegate = null;
+            if (roles.wirePcef() || roles.wirePcefStandalone()) {
+                pcefDelegate = new PcefSbb.$Concrete(pcefService);
+            }
+            // Gx RAR belongs to the PCEF on a PGW/PCEF role; Gx CCR and every Rx
+            // request belong to the PCRF role (TS 29.212 §5.6.4, TS 29.214 §5.6).
+            PcrfSbb pcrfRoute = pcrfDelegate;
+            PcefSbb pcefRoute = pcefDelegate;
+            et.epc.hss.PcrfPort diameterRoute = (pcrfRoute == null && pcefRoute == null)
+                    ? null : req -> routeDiameterRequest(pcrfRoute, pcefRoute, req);
             container.registerSbbType(DiameterGatewaySbb.class,
-                    () -> new DiameterGatewaySbb.$Concrete(hssService, cxService, pcrfSbb::handle)
+                    () -> new DiameterGatewaySbb.$Concrete(hssService, cxService, diameterRoute)
                             .withAnswerSink(this::routeDiameterAnswer)
                             .withTimeoutSink(this::routeDiameterTimeout));
             container.mapEventToSbb(DiameterRequestEvent.class, "DiameterGatewaySbb");
@@ -346,7 +410,8 @@ public final class EpcBootstrap {
                 pgwProcedure = new et.epc.host.sbb.PgwS5cProcedure(pgw, () -> gxWireClient, gtp);
             }
             container.registerSbbType(GtpGatewaySbb.class,
-                    () -> new GtpGatewaySbb.$Concrete(sgw, pgw, pf).withPgwProcedure(pgwProcedure));
+                    () -> new GtpGatewaySbb.$Concrete(sgw, pgw, pf).withPgwProcedure(pgwProcedure)
+                            .withOutcomePort(gtp));
             container.mapEventToSbb(Gtpv2MessageEvent.class, "GtpGatewaySbb");
             container.mapEventToSbb(GtpEchoEvent.class, "GtpGatewaySbb");
             container.mapEventToSbb(GtpProcedureTimeoutEvent.class, "GtpGatewaySbb");
@@ -360,10 +425,11 @@ public final class EpcBootstrap {
         if (pfcp != null) {
             container.registerRa(pfcp, pfcp);
         }
-        if (roles.wireUp() && upAgent != null) {
+        if (roles.wireUp() && upN4 != null) {
             // NB: on a combined CP+UP node this maps PfcpMessageEvent to UpfPfcpSbb,
             // overriding the GtpGatewaySbb mapping — roles stay split in deploy.
-            new UpfApp().install(container, upAgent, upIpIndex);
+            upN4.attachPfcp(container.getRaCommandPort("pfcp-ra"));
+            new UpfApp().install(container, upN4);
             wired.add("up-app");
         }
         if (roles.wireDiameter()) {
@@ -423,10 +489,10 @@ public final class EpcBootstrap {
             sessions = new DualWriteSessionStore(hot, sink, durableExecutor);
             wired.add("sessions-durable");
             policyRepo = new JdbcPolicyRepository(dataSource);
-            if (pccCache != null) {
-                pcc = new IspnPccCache(pccCache, policyRepo);
-                wired.add("pcc-postgres");
-            }
+            pcc = pccCache != null
+                    ? new IspnPccCache(pccCache, policyRepo)
+                    : new HeapPccCache(policyRepo);
+            wired.add("pcc-postgres");
         } else {
             // No Postgres: the shared cache alone still lets another node answer (DIST_SYNC).
             sessions = sessionsCache != null
@@ -465,11 +531,27 @@ public final class EpcBootstrap {
             cxService = new CxService(hssRepo, secrets, CxService.servingOr(scscfUri));
             wired.add(db ? "secrets-postgres" : "secrets-heap");
         }
-        // Advertised in every F-TEID we hand out (S11 / S1-U / S5-C / S5-U) and the PFCP peer
-        // (SGW-U on Sxa, PGW-U on Sxb). Both were hard-coded to 127.0.0.1: a split SGW-C / PGW-C
-        // told its peers to answer on their own loopback and programmed a UP that was not there.
+        // Advertised in every F-TEID we hand out and the PFCP peer (SGW-U on Sxa,
+        // PGW-U on Sxb). Control-plane F-TEIDs (S11, S5-C) carry `local`;
+        // user-plane F-TEIDs (S1-U, S5-U) carry the UP's own address — in split
+        // roles that value is mandatory (epc.sgwu/pgwu.user-address), otherwise
+        // the eNB / PGW-U would send GTP-U to a node that has no user plane.
         InetAddress local = planeLocal != null ? planeLocal : loopback();
         InetSocketAddress up = upPeer;
+        if (roles.sgwc() && !roles.pgwc() && sgwuUserAddress == null) {
+            throw new IllegalStateException(
+                    "epc.sgwu.user-address (EPC_SGWU_USER_ADDRESS) is required when SGW-C runs split"
+                    + " from PGW-C: S1-U/S5-U F-TEIDs would advertise the control-plane address "
+                    + local.getHostAddress() + " instead of the SGW-U");
+        }
+        if (roles.pgwc() && !roles.sgwc() && pgwuUserAddress == null) {
+            throw new IllegalStateException(
+                    "epc.pgwu.user-address (EPC_PGWU_USER_ADDRESS) is required when PGW-C runs split"
+                    + " from SGW-C: the S5-U PGW F-TEID would advertise the control-plane address "
+                    + local.getHostAddress() + " instead of the PGW-U");
+        }
+        InetAddress sgwUserAddr = sgwuUserAddress != null ? sgwuUserAddress : local;
+        InetAddress pgwUserAddr = pgwuUserAddress != null ? pgwuUserAddress : local;
         if (roles.wireDiameter()) {
             s6a = new S6aPeerWatch();
             s6a.bound();
@@ -489,6 +571,10 @@ public final class EpcBootstrap {
             pfcp = new PfcpRaEndpoint();
             // Node ID = the plane address: it is also the F-SEID address the peer answers to.
             pfcp.setNodeId(com.microjainslee.ra.pfcp.PfcpNodeId.of(local));
+            if (roles.wireUp()) {
+                // TS 29.244 §8.2.25 Table 8.2.25-1 :14166-14167: octet 6, bit 1 is EMPU.
+                pfcp.setUpFunctionFeatures(upFunctionFeatures());
+            }
             wired.add(PfcpRaEndpoint.RA_NAME);
         }
         if (roles.wirePcef() || roles.wirePcefStandalone() || roles.wireGtpS11()) {
@@ -496,29 +582,36 @@ public final class EpcBootstrap {
         }
         if (roles.wirePcef() || roles.wirePcefStandalone()) {
             if (roles.wirePcef()) {
-                pgw = new PgwControl(cluster, new Ipam(), pcefService, sessions, pfcp, local, up);
+                // gtp lets a PGW-C role initiate S5-C Create/Delete Bearer (TS 29.274 §7.2.3 /
+                // §7.2.9.2); null in a standalone PCEF that has no GTP-C plane.
+                pgw = new PgwControl(cluster, new Ipam(), pcefService, sessions, pfcp, local, up,
+                        pgwUserAddr, urrVolumeThresholdBytes, urrTimeThresholdSeconds, pfcpTimeoutMs, gtp);
             }
             wired.add("pcef");
         }
         if (roles.wireGtpS11()) {
             if (pgw == null) {
-                pgw = new PgwControl(cluster, new Ipam(), pcefService, sessions, pfcp, local, up);
+                pgw = new PgwControl(cluster, new Ipam(), pcefService, sessions, pfcp, local, up,
+                        pgwUserAddr, urrVolumeThresholdBytes, urrTimeThresholdSeconds, pfcpTimeoutMs, gtp);
             }
-            sgw = new SgwControl(cluster, sessions, pgw, pfcp, local, local, up,
-                    gtp, s5cWire, new InetSocketAddress(s5cPgwcPeerHost, s5cPgwcPeerPort));
+            sgw = new SgwControl(cluster, sessions, pgw, pfcp, local, sgwUserAddr, up,
+                    gtp, s5cWire, new InetSocketAddress(s5cPgwcPeerHost, s5cPgwcPeerPort), pfcpTimeoutMs);
+            sgw.setEndMarkerSupport(() -> {
+                com.microjainslee.ra.pfcp.PfcpFunctionFeatures features = pfcp.peerFeatures(up);
+                return features != null && features.endMarkerSupported();
+            });
         }
         if (roles.wireUp()) {
-            // UP role hosted here: LinuxGtpAgent + URR charging loop. GTP-U stays
-            // non-JVM; the poller samples kernel nft counters off the hot path.
+            // UP role hosted here: epc-upd daemon link + URR charging loop. GTP-U stays
+            // non-JVM (the daemon); the poller samples its STATS counters off the hot path.
             UrrDatastore urrStore = db ? new JdbcUrrDatastore(dataSource) : new HeapUrrDatastore();
-            upAgent = new LinuxGtpAgent("gtp0", urrStore, upUrrBaselinePersistMs)
-                    .withQerEnabled(upQerEnabled);
-            upIpIndex = new UrrIpIndex();
+            LinuxUrrRegistry registry = new LinuxUrrRegistry(urrStore, upUrrBaselinePersistMs);
+            UpdClient upd = new UpdClient(Path.of(updSock));
+            upN4 = new UpfN4Service(upd, new UpfSessionTable(), registry);
             if ("poll".equalsIgnoreCase(upUrrMode)) {
-                ReportSink sink = new PfcpReportSink(pfcp, upCpPeer);
-                UrrCounterSampler sampler = new NftUrrSampler(ProcessRunner.processBuilder(),
-                        NftUrrSampler.DEFAULT_TABLE, NftUrrSampler.DEFAULT_SET, upIpIndex);
-                urrPoller = new UrrPoller(upAgent.urr(), sampler, upUrrPollMs, sink);
+                ReportSink sink = new PfcpReportSink(pfcp, upN4.sessions());
+                UrrCounterSampler sampler = new UpdStatsSampler(upd);
+                urrPoller = new UrrPoller(registry, sampler, upUrrPollMs, sink);
             }
             wired.add(db ? "up-urr-postgres" : "up-urr-heap");
             if (!wired.contains("up")) {
@@ -533,6 +626,11 @@ public final class EpcBootstrap {
         }
     }
 
+    /** UP Function Features bytes: octet 5 reserved here, octet 6 bit 1 = EMPU. */
+    static byte[] upFunctionFeatures() {
+        return new byte[] {0x00, 0x01};
+    }
+
     /**
      * Vendor ra-diameter. SCTP preferred for S6a when the stack enables it;
      * peer live = {@link DiameterRaEndpoint#isPeerReady()} only.
@@ -545,6 +643,10 @@ public final class EpcBootstrap {
 
     private void wireDiameterRaOn(MicroSleeContainer container) {
         DiameterRaEndpoint endpoint = newDiameterEndpoint();
+        PcrfSbb pcrf = pcrfSbb;
+        if (pcrf != null) {
+            pcrf.bindDiameter(endpoint);
+        }
         container.registerRa(endpoint, endpoint);
         bindDiameter(new DiameterPeerPort(endpoint));
         // Phase C Gx wire seam: CCR-I from PCEF to the PCRF peer over Diameter.
@@ -563,8 +665,27 @@ public final class EpcBootstrap {
         }
     }
 
-    /** Gx CCA → the PGW-C procedure waiting on it (phase 2); other answers are not ours. */
+    /** Role-correct Gx/Rx request ownership (TS 29.212 §5.6.4, TS 29.214 §5.6). */
+    static com.microjainslee.ra.diameter.command.SendDiameterAnswer routeDiameterRequest(
+            PcrfSbb pcrf, PcefSbb pcef, DiameterRequestEvent req) {
+        if (req.applicationId() == PcrfSbb.GX && req.commandCode() == PcrfSbb.GX_RAR_CMD
+                && pcef != null) {
+            return pcef.handle(req);
+        }
+        if (pcrf != null) {
+            return pcrf.handle(req);
+        }
+        return com.microjainslee.ra.diameter.command.SendDiameterAnswer.error(
+                req.sessionId(), req.applicationId(), req.commandCode(),
+                req.hopByHopId(), req.endToEndId(), 3007L);
+    }
+
+    /** PCRF RAA/ASA and PGW-C CCA completion routing by application and command. */
     private void routeDiameterAnswer(DiameterAnswerEvent ans) {
+        PcrfSbb pcrf = pcrfSbb;
+        if (pcrf != null && pcrf.onAnswer(ans)) {
+            return;
+        }
         et.epc.host.sbb.PgwS5cProcedure proc = pgwProcedure;
         if (proc != null && proc.onCca(ans)) {
             return;
@@ -574,8 +695,12 @@ public final class EpcBootstrap {
         }
     }
 
-    /** Gx Tx timer expired → the PGW-C procedure finishes with its local policy. */
+    /** Diameter Tx timer expiry completes exactly the procedure that owns the request. */
     private void routeDiameterTimeout(com.microjainslee.ra.diameter.events.DiameterTimeoutEvent t) {
+        PcrfSbb pcrf = pcrfSbb;
+        if (pcrf != null && pcrf.onTimeout(t)) {
+            return;
+        }
         et.epc.host.sbb.PgwS5cProcedure proc = pgwProcedure;
         if (proc != null) {
             proc.onTimeout(t);
@@ -593,7 +718,9 @@ public final class EpcBootstrap {
         cfg.setProductName("epc-diameter");
         // Tx timer for our own requests (Gx CCR): silence becomes a DiameterTimeoutEvent.
         GxWireConfig tx = GxWireConfig.fromEnv();
-        if (tx.wire()) {
+        if (roles.wirePcrf()) {
+            cfg.setRequestTimeoutMs(Integer.getInteger("epc.pcrf.request-timeout-ms", 3000));
+        } else if (tx.wire()) {
             cfg.setRequestTimeoutMs(tx.ccrTimeoutMs());
         }
         // Connection stays in diameter-ra (TCP today; SCTP/Corsac when that stack is live).
@@ -631,6 +758,11 @@ public final class EpcBootstrap {
     /** Tests / CDI can inject an already-constructed vendor endpoint. */
     public void bindDiameter(DiameterPeerPort port) {
         this.diameter = port;
+        // A configured Diameter peer must complete CER/CEA before this node is
+        // called ready: /epc/status said UP while the association was still cold
+        // and the first CCR timed out after 2000 ms (docs/agents/p1-cold-start.md).
+        // isPeerReady() is the RA's peer truth; no timer lives here.
+        readiness.require("diameter", port::live);
         // Route server-initiated S6a (CLR/PUR/IDR) and Cx (RTR/PPR) through the
         // Diameter RA command-port seam once the peer peer is bound.
         if (hssService != null) {
@@ -638,6 +770,12 @@ public final class EpcBootstrap {
         }
         if (cxService != null) {
             cxService.withSender(diameter::send);
+        }
+        PcrfSbb pcrf = pcrfSbb;
+        if (pcrf != null && slee != null) {
+            // Manual PCRF delegates do not receive @InjectRa; bind before the first
+            // Rx AAR can require a Gx RAR (TS 29.214 §4.4.1 / TS 29.212 §4.5.2).
+            pcrf.bindDiameter(slee.getRaCommandPort(DIAMETER_RA));
         }
         s6a = new S6aPeerWatch();
         s6a.bound();
@@ -653,13 +791,20 @@ public final class EpcBootstrap {
     }
 
     public void stop() {
+        if (sgw != null) {
+            sgw.close();
+        }
+        if (pgw != null) {
+            pgw.close();
+        }
         if (urrPoller != null) {
             urrPoller.stop();
             urrPoller = null;
         }
-        if (upAgent != null) {
-            // Flush in-memory baselines (throttled persists may lag) before teardown.
-            upAgent.urr().persist();
+        if (upN4 != null) {
+            // Closes the epc-upd link and flushes the URR baselines (throttled persists may lag).
+            upN4.close();
+            upN4 = null;
         }
         if (diameter != null) {
             diameter.endpoint().deactivate();
@@ -694,6 +839,11 @@ public final class EpcBootstrap {
 
     public DiameterPeerPort diameter() {
         return diameter;
+    }
+
+    /** Readiness of the links this node must have (Diameter CER/CEA); see {@link ReadinessGate}. */
+    public ReadinessGate readiness() {
+        return readiness;
     }
 
     public SessionStore sessions() {
@@ -745,9 +895,9 @@ public final class EpcBootstrap {
         return pgw;
     }
 
-    /** UP-role Linux GTP agent, or {@code null} when the UP role is off. */
-    public LinuxGtpAgent upAgent() {
-        return upAgent;
+    /** UP N4 service (epc-upd link + sessions + URR), or {@code null} when the UP role is off. */
+    public UpfN4Service upN4() {
+        return upN4;
     }
 
     /** URR poller, or {@code null} unless mode=poll and the UP role is on. */
@@ -755,9 +905,18 @@ public final class EpcBootstrap {
         return urrPoller;
     }
 
-    /** UE-IP → URR attribution index used by the UP role, or {@code null}. */
-    public UrrIpIndex urrIpIndex() {
-        return upIpIndex;
+    /**
+     * /epc/status UP link: live only while the epc-upd daemon answers PING, or {@code null}
+     * when the UP role is off.
+     */
+    public PeerLink updLink() {
+        UpfN4Service service = upN4;
+        if (service == null) {
+            return null;
+        }
+        return service.linkUp()
+                ? PeerLink.up("up", service.linkEvidence())
+                : PeerLink.down("up", false, service.linkEvidence());
     }
 
     public MicroSleeContainer slee() {

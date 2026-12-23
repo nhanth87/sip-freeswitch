@@ -16,9 +16,9 @@ import org.junit.jupiter.api.Test;
 class HomeEslRemapServiceTest {
 
     private static final FsPairRegistry.EslTarget FS1 =
-            new FsPairRegistry.EslTarget("fs-1", "127.0.0.1", 8021, "ClueCon", 0);
+            new FsPairRegistry.EslTarget("fs-1", "127.0.0.1", 8021, "test-esl-pass", 0);
     private static final FsPairRegistry.EslTarget FS2 =
-            new FsPairRegistry.EslTarget("fs-2", "10.0.0.22", 8021, "ClueCon", 0);
+            new FsPairRegistry.EslTarget("fs-2", "10.0.0.22", 8021, "test-esl-pass", 0);
 
     private FsPairRegistry pairs;
     private FreeSwitchRaBridge bridge;

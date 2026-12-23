@@ -3,9 +3,13 @@ package et.elisa.sbbs;
 import com.microjainslee.api.ActivityContextInterface;
 import com.microjainslee.api.RaCommandPort;
 import com.microjainslee.api.Sbb;
+import com.microjainslee.api.SbbContext;
 import com.microjainslee.api.SleeEvent;
 import com.microjainslee.api.SleeEventHandler;
+import com.microjainslee.api.annotations.InitialEventSelect;
 import com.microjainslee.api.annotations.InjectRa;
+import com.microjainslee.core.ies.InitialEventSelectCondition;
+import com.microjainslee.core.ies.InitialEventSelectResult;
 import com.microjainslee.ra.sipservlet.command.SendAck;
 import com.microjainslee.ra.sipservlet.command.SendBye;
 import com.microjainslee.ra.sipservlet.command.SendCancel;
@@ -46,6 +50,9 @@ public final class ProxySbb implements Sbb, SleeEventHandler {
     private final String elisaNodeId;
     private final String fsNodeId;
 
+    /** Frees the entity on a terminal event (§6.3); bound by the container. */
+    private final SbbEntityLifecycle lifecycle = new SbbEntityLifecycle();
+
     @InjectRa(name = "sip-servlet-ra")
     private volatile RaCommandPort sipRa;
 
@@ -72,6 +79,43 @@ public final class ProxySbb implements Sbb, SleeEventHandler {
     }
 
     @Override
+    public void setSbbContext(SbbContext ctx) {
+        lifecycle.bind(ctx);
+    }
+
+    @Override
+    public void unsetSbbContext() {
+        lifecycle.unbind();
+    }
+
+    /**
+     * Convergence on the SIP dialog identity. Every event this SBB handles carries the
+     * Call-ID; RFC 3261 §12.2.1.1 identifies a dialog by Call-ID, local tag and remote tag,
+     * but only {@link SipInviteEvent} exposes a tag ({@code toTag}), so the Call-ID is the
+     * identity the events share. OPTIONS is not part of a dialog (RFC 3261 §11) and is
+     * handled as a one-shot request under its own key.
+     */
+    @InitialEventSelect(name = "proxy-sip")
+    public InitialEventSelectResult selectInitialEvent(InitialEventSelectCondition c) {
+        String sbb = "ProxySbb";
+        return switch (c.getEvent()) {
+            case SipInviteEvent e -> SbbConvergence.initial(
+                    SbbConvergence.key(sbb, SbbConvergence.SIP, e.callId()));
+            case SipByeEvent e -> SbbConvergence.continuing(
+                    SbbConvergence.key(sbb, SbbConvergence.SIP, e.callId()));
+            case SipAckEvent e -> SbbConvergence.continuing(
+                    SbbConvergence.key(sbb, SbbConvergence.SIP, e.callId()));
+            case SipCancelEvent e -> SbbConvergence.continuing(
+                    SbbConvergence.key(sbb, SbbConvergence.SIP, e.callId()));
+            case SipResponseEvent e -> SbbConvergence.continuing(
+                    SbbConvergence.key(sbb, SbbConvergence.SIP, e.callId()));
+            case SipOptionsEvent e -> SbbConvergence.initial(
+                    SbbConvergence.key(sbb, "options", e.callId()));
+            default -> SbbConvergence.drop();
+        };
+    }
+
+    @Override
     public void sbbActivate() {
     }
 
@@ -94,6 +138,35 @@ public final class ProxySbb implements Sbb, SleeEventHandler {
             case SipResponseEvent e -> onResponse(e);
             default -> LOG.trace("[ProxySbb] Unhandled: {}", event.getClass().getSimpleName());
         }
+        if (isTerminal(event)) {
+            lifecycle.remove();
+        }
+    }
+
+    /**
+     * Events after which this dialog/request has nothing left to do, so the entity and its
+     * convergence entry are freed: BYE and CANCEL end the dialog, OPTIONS is one-shot, and a
+     * final response ends the transaction it answers (RFC 3261 §13.2.2.3 for non-2xx,
+     * §13.2.2.4 for 2xx of a BYE/REGISTER/OPTIONS; a 2xx INVITE keeps the dialog for ACK/BYE).
+     */
+    static boolean isTerminal(SleeEvent event) {
+        return switch (event) {
+            case SipByeEvent e -> true;
+            case SipCancelEvent e -> true;
+            case SipOptionsEvent e -> true;
+            case SipResponseEvent e -> {
+                if (!e.isFinal()) {
+                    yield false;
+                }
+                String cseq = e.cseqMethod();
+                boolean endsTransaction = "BYE".equalsIgnoreCase(cseq)
+                        || "CANCEL".equalsIgnoreCase(cseq)
+                        || "REGISTER".equalsIgnoreCase(cseq)
+                        || "OPTIONS".equalsIgnoreCase(cseq);
+                yield endsTransaction || e.statusCode() >= 300;
+            }
+            default -> false;
+        };
     }
 
     void onInvite(SipInviteEvent e) {

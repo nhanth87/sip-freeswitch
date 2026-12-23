@@ -1,12 +1,18 @@
 # mvn lab deps — Postgres + FreeSWITCH for an Elisa started from Maven on the host
 # (./tools/build-all.sh && ./run.sh). Full containerised lab = root docker-compose.yml.
 #
-#   docker compose -f freeswitch/docker-compose.yml up -d
-#   ./run.sh                        # Elisa :5060 SIP / :8088 admin, JDBC localhost:5432
-#   ./tools/bench-cps.sh 500 30     # INVITE → Elisa → FS MRF sip:1000@127.0.0.1:5062
+# W15 — no default credentials anywhere: generate the git-ignored .env first, then
+# start the lab and export the same file for the host-side Elisa:
+#
+#   tools/gen-lab-secrets.sh
+#   docker compose -f freeswitch/docker-compose.yml --env-file .env up -d
+#   set -a; . ./.env; set +a; ./run.sh        # Elisa :5060 SIP / :8088 admin
+#   ./tools/bench-cps.sh 500 30               # INVITE → Elisa → FS MRF sip:127.0.0.1:5062
 #
 # FS runs on the host network so xml_curl (→127.0.0.1:8088), ESL (127.0.0.1:8021) and the
-# SIP trunk (127.0.0.1:5062) need no NAT. Overlays: conf/README.md.
+# SIP trunk (127.0.0.1:5062) need no NAT. The ESL password is rendered from SF_ESL_PASSWORD
+# by the one-shot fs-esl-render service (freeswitch/docker/fs-render.sh) — never stored in
+# this repo. Overlays: docs/freeswitch/conf.md.
 
 services:
   postgres:
@@ -14,26 +20,46 @@ services:
     environment:
       POSTGRES_DB: elisa
       POSTGRES_USER: elisa
-      POSTGRES_PASSWORD: elisa
+      POSTGRES_PASSWORD: ${SF_DB_PASSWORD:?run tools/gen-lab-secrets.sh}
     # Lab DB: no fsync wait per commit (Elisa CDR/CMP/session writes); never for prod.
     command: ["postgres", "-c", "max_connections=200", "-c", "synchronous_commit=off"]
     ports: ["127.0.0.1:5432:5432"]
     volumes: [mvn-postgres:/var/lib/postgresql/data]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U elisa -d elisa"]
+      test: ["CMD-SHELL", "pg_isready -U elisa"]
       interval: 5s
       timeout: 5s
       retries: 12
 
+  # One-shot render of the ESL password from the environment (W15).
+  fs-esl-render:
+    image: safarov/freeswitch:latest
+    entrypoint: ["/bin/sh", "/fs-boot/fs-render.sh"]
+    command: []
+    environment:
+      SF_ESL_PASSWORD: ${SF_ESL_PASSWORD:?run tools/gen-lab-secrets.sh}
+    volumes:
+      - ./docker/fs-render.sh:/fs-boot/fs-render.sh:ro
+      # mvn lab: ESL on loopback only (host network).
+      - ./conf/autoload_configs/event_socket.mvn.conf.xml:/fs-overlays/event_socket.conf.xml:ro
+      - ./conf/autoload_configs/acl.conf.xml:/fs-overlays/acl.conf.xml:ro
+      - ./conf/autoload_configs/xml_curl.mvn.conf.xml:/fs-overlays/xml_curl.conf.xml:ro
+      # mvn lab core tuning (docs/freeswitch/conf.md): mod_xml_curl on, 5000 CPS caps.
+      - ./conf/autoload_configs/modules.conf.xml:/fs-overlays/modules.conf.xml:ro
+      - ./conf/autoload_configs/switch.conf.xml:/fs-overlays/switch.conf.xml:ro
+      - mvn-fs-esl-conf:/fs-out
+
   freeswitch:
     image: safarov/freeswitch:latest
     network_mode: host
+    depends_on:
+      fs-esl-render:
+        condition: service_completed_successfully
     volumes:
-      - ./conf/autoload_configs/switch.conf.xml:/etc/freeswitch/autoload_configs/switch.conf.xml:ro
-      - ./conf/autoload_configs/modules.conf.xml:/etc/freeswitch/autoload_configs/modules.conf.xml:ro
-      - ./conf/autoload_configs/acl.conf.xml:/etc/freeswitch/autoload_configs/acl.conf.xml:ro
-      - ./conf/autoload_configs/event_socket.mvn.conf.xml:/etc/freeswitch/autoload_configs/event_socket.conf.xml:ro
-      - ./conf/autoload_configs/xml_curl.mvn.conf.xml:/etc/freeswitch/autoload_configs/xml_curl.conf.xml:ro
+      # Rendered autoload_configs (vanilla + overlays + ESL password) and .fs_cli_conf
+      # for the fs_cli healthcheck — no per-file binds into the rendered tree.
+      - mvn-fs-esl-conf:/etc/freeswitch/autoload_configs:ro
+      - mvn-fs-esl-conf:/root
       - ./conf/sip_profiles/external.mvn.xml:/etc/freeswitch/sip_profiles/external.xml:ro
       - ./conf/sip_profiles/disabled.xml:/etc/freeswitch/sip_profiles/internal.xml:ro
       - ./conf/sip_profiles/disabled.xml:/etc/freeswitch/sip_profiles/internal-ipv6.xml:ro
@@ -47,3 +73,4 @@ services:
 
 volumes:
   mvn-postgres: {}
+  mvn-fs-esl-conf: {}

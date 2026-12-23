@@ -39,4 +39,19 @@ class LinkStatusBoardTest {
             assertTrue(true);
         }
     }
+
+    @Test
+    void upLinkIsOnlyLiveWhileTheSupplierSaysSo() {
+        LinkStatusBoard live = new LinkStatusBoard(null, null, null, null, null,
+                () -> PeerLink.up("up", "PING OK version=1 sessions=0"));
+        assertTrue(live.snapshot().get("up").live());
+
+        LinkStatusBoard down = new LinkStatusBoard(null, null, null, null, null,
+                () -> PeerLink.down("up", false, "PING failed"));
+        assertFalse(down.snapshot().get("up").live());
+        assertFalse(down.anyLive());
+
+        LinkStatusBoard noRole = new LinkStatusBoard(null, null, null, null, null, () -> null);
+        assertTrue(noRole.snapshot().isEmpty(), "UP role off contributes no link");
+    }
 }

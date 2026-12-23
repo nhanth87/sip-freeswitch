@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>ELISA EPC subscribers</title>
+  <script>(function(){try{var t=localStorage.getItem('sf-theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);else document.documentElement.setAttribute('data-theme','dark')}catch(e){document.documentElement.setAttribute('data-theme','dark')}})()</script>
+  <link rel="stylesheet" href="/admin/static/admin.css"/>
+  <script src="/admin/static/htmx.min.js"></script>
+  <script defer src="/admin/static/sf-shell.js"></script>
+  <script defer src="/admin/static/epc-console.js"></script>
+  <script defer src="/admin/static/alpine.min.js"></script>
+</head>
+<body class="sf-app" x-data="sfShell()">
+<div class="sf-layout" :class="{'rail-collapsed': railCollapsed, 'rail-open': mobileOpen}">
+  {{NAV_RAIL}}
+  <div class="sf-content">
+    <div class="sf-topbar">
+      <div style="display:flex;gap:.75rem;align-items:center">
+        <button type="button" class="btn btn-ghost" @click="toggleMobile()" aria-label="Menu">☰</button>
+        <span class="hx-live-badge">EPC</span>
+      </div>
+      <div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap">{{AUTH_NAV}}</div>
+    </div>
+    <main class="sf-main">
+      <p class="eyebrow">EPC core · HSS</p>
+      <div class="ops-section-indent">
+        <h1>Subscribers</h1>
+        <p class="hint">Search by IMSI, MSISDN, IMPI or IMPU. Ki / OPc are write-only: they are entered, never shown
+          and never pre-filled. Every write reports what the API said about the network effect (each Diameter message,
+          sent or not sent and why).</p>
+
+        <form class="panel" style="margin:1rem 0;display:flex;gap:.5rem;align-items:end;max-width:36rem"
+              hx-get="/admin/epc/partial/subscribers" hx-target="#epc-sub-list" hx-swap="innerHTML">
+          <label style="flex:1;margin:0">Search
+            <input name="q" class="mono" placeholder="IMSI / MSISDN / IMPI / IMPU" autocomplete="off"/>
+          </label>
+          <button class="btn btn-line" type="submit">Search</button>
+        </form>
+
+        <div id="epc-sub-list" hx-get="/admin/epc/partial/subscribers" hx-trigger="load" hx-swap="innerHTML">
+          <p class="hint">loading subscribers…</p>
+        </div>
+
+        <section class="panel" style="margin:1.5rem 0">
+          <h2>Create subscriber</h2>
+          <form hx-post="/admin/epc/subscribers" hx-target="#res-create" hx-swap="innerHTML"
+                style="display:grid;gap:.5rem;max-width:44rem">
+            <input type="hidden" name="csrf" value="{{CSRF}}"/>
+            <div class="epc-form-grid">
+              <label>IMSI <input name="imsi" class="mono" required placeholder="001010000000001"/></label>
+              <label>MSISDN <input name="msisdn" class="mono" required placeholder="+251911000001"/></label>
+              <label>MCC <input name="mcc" class="mono" placeholder="001"/></label>
+              <label>MNC <input name="mnc" class="mono" placeholder="01"/></label>
+              <label>Enabled
+                <select name="enabled"><option value="true">enabled</option><option value="false">disabled</option></select>
+              </label>
+              <label>Default APN <input name="defaultApn" class="mono" placeholder="internet"/></label>
+              <label>QCI <input name="qci" class="mono" value="9"/></label>
+              <label>ARP priority <input name="arpPriority" class="mono" value="8"/></label>
+              <label>UE AMBR UL bps <input name="ueAmbrUlBps" class="mono" value="1000000000"/></label>
+              <label>UE AMBR DL bps <input name="ueAmbrDlBps" class="mono" value="1000000000"/></label>
+              <label>Charging characteristics <input name="chargingCharacteristics" class="mono" value="0"/></label>
+            </div>
+            <label><input type="checkbox" name="preemptionCapability" value="true"/> Preemption capability</label>
+            <label><input type="checkbox" name="preemptionVulnerability" value="true"/> Preemption vulnerability</label>
+
+            <details>
+              <summary class="hint">SIM credentials (write-only)</summary>
+              <label>Ki (32 hex) <input name="ki" class="mono" type="password" autocomplete="off"/></label>
+              <label>OPc (32 hex) <input name="opc" class="mono" type="password" autocomplete="off"/></label>
+              <label>AMF (4 hex) <input name="amf" class="mono" autocomplete="off"/></label>
+            </details>
+
+            <details>
+              <summary class="hint">First APN profile</summary>
+              <div class="epc-form-grid">
+                <label>APN <input name="apn" class="mono" placeholder="internet"/></label>
+                <label>APN QCI <input name="apnQci" class="mono" value="9"/></label>
+                <label>APN ARP <input name="apnArpPriority" class="mono" value="8"/></label>
+                <label>APN AMBR UL bps <input name="apnAmbrUlBps" class="mono" value="100000000"/></label>
+                <label>APN AMBR DL bps <input name="apnAmbrDlBps" class="mono" value="100000000"/></label>
+              </div>
+            </details>
+
+            <details>
+              <summary class="hint">IMS identity / iFC</summary>
+              <label>IMPI <input name="impi" class="mono" placeholder="001010000000001@ims.lab"/></label>
+              <label>IMPU (comma or newline separated) <textarea name="impus" class="mono" rows="2"></textarea></label>
+              <label>iFC / service profile JSON <textarea name="serviceProfileJson" class="mono" rows="2"></textarea></label>
+            </details>
+
+            <button class="btn btn-primary" type="submit">Create subscriber</button>
+          </form>
+          <div id="res-create"></div>
+        </section>
+      </div>
+    </main>
+  </div>
+</div>
+</body>
+</html>

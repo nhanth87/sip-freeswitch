@@ -260,7 +260,13 @@ class EpcConfigResourceTest {
 
     /** Bare resource instance (no CDI): every field set, runtime left null. */
     private static EpcConfigResource newResource() {
-        EpcConfigResource r = new EpcConfigResource();
+        EpcConfigResource r = new EpcConfigResource() {
+            @Override
+            void auditWrite(String key, Map<String, Object> result) {
+                // No Postgres in a unit test; the write path itself is covered
+                // by EpcAdminAuditServiceTest.
+            }
+        };
         r.httpPort = 8099;
         r.datastoreEnabled = true;
         r.roleHss = true;
@@ -311,7 +317,7 @@ class EpcConfigResourceTest {
         r.s5cPgwcPeerHost = "127.0.0.1";
         r.s5cPgwcPeerPort = 2123;
         r.jdbcUrl = EpcJdbc.DEFAULT_URL;
-        r.hssSecretKekHex = "000102030405060708090a0b0c0d0e0f";
+        r.hssSecretKekHex = "112233445566778899aabbccddeeff00";
         r.ttlSeconds = 7200L;
         return r;
     }

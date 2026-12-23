@@ -1,0 +1,147 @@
+<div class="epc-list-head hint mono">node {{NODE}} · {{IMSI}}</div>
+
+<section class="panel">
+  <h2>Current data</h2>
+  {{SUMMARY}}
+</section>
+
+<section class="panel">
+  <h2>Registration state <span class="badge badge-line">{{REG_STATE}}</span></h2>
+  {{REGISTRATION}}
+</section>
+
+<section class="panel">
+  <h2>Edit subscriber</h2>
+  <p class="hint">Saving a profile change makes the API send S6a IDR and Cx PPR. Ki / OPc are never pre-filled;
+    leave them empty to keep the stored keys.</p>
+  <form hx-post="/admin/epc/subscribers/{{IMSI_ENC}}/update" hx-target="#res-update" hx-swap="innerHTML"
+        style="display:grid;gap:.5rem;max-width:44rem">
+    <input type="hidden" name="csrf" value="{{CSRF}}"/>
+    <div class="epc-form-grid">
+      <label>MSISDN <input name="msisdn" class="mono" value="{{MSISDN}}"/></label>
+      <label>MCC <input name="mcc" class="mono" value="{{MCC}}"/></label>
+      <label>MNC <input name="mnc" class="mono" value="{{MNC}}"/></label>
+      <label>Enabled
+        <select name="enabled">{{ENABLED_OPTIONS}}</select>
+      </label>
+      <label>Default APN <input name="defaultApn" class="mono" value="{{DEFAULT_APN}}"/></label>
+      <label>QCI (blank keeps current) <input name="qci" class="mono"/></label>
+      <label>ARP priority (blank keeps current) <input name="arpPriority" class="mono"/></label>
+      <label>UE AMBR UL bps <input name="ueAmbrUlBps" class="mono" value="{{UE_UL}}"/></label>
+      <label>UE AMBR DL bps <input name="ueAmbrDlBps" class="mono" value="{{UE_DL}}"/></label>
+      <label>Charging characteristics <input name="chargingCharacteristics" class="mono" value="{{CHARGING}}"/></label>
+      <label>Ki (32 hex, write-only) <input name="ki" type="password" class="mono" autocomplete="off"/></label>
+      <label>OPc (32 hex, write-only) <input name="opc" type="password" class="mono" autocomplete="off"/></label>
+      <label>AMF (4 hex) <input name="amf" class="mono" autocomplete="off"/></label>
+    </div>
+    <div class="epc-form-grid">
+      <label>Preemption capability
+        <select name="preemptionCapability"><option value="">keep</option><option value="true">true</option><option value="false">false</option></select>
+      </label>
+      <label>Preemption vulnerability
+        <select name="preemptionVulnerability"><option value="">keep</option><option value="true">true</option><option value="false">false</option></select>
+      </label>
+    </div>
+    <button class="btn btn-primary" type="submit">Save profile</button>
+  </form>
+  <div id="res-update"></div>
+</section>
+
+<section class="panel">
+  <h2>State changes</h2>
+  <div style="display:flex;gap:.5rem;flex-wrap:wrap;align-items:start">
+
+    <div class="epc-danger" x-data="epcConfirm()">
+      <button type="button" class="btn btn-danger" @click="toggle()"
+              x-text="open ? 'Cancel' : 'Suspend…'">Suspend…</button>
+      <div x-show="open" style="margin-top:.5rem;max-width:28rem">
+        <form hx-post="/admin/epc/subscribers/{{IMSI_ENC}}/suspend" hx-target="#res-suspend" hx-swap="innerHTML">
+          <input type="hidden" name="csrf" value="{{CSRF}}"/>
+          <p class="hint">The UE is detached: S6a CLR (subscription withdrawal) and Cx RTR are sent, then the
+            subscriber is disabled.</p>
+          <label><input type="checkbox" name="confirm" value="detach" x-model="ack"/> I understand the UE is detached.</label>
+          <button class="btn btn-danger" type="submit" :disabled="!ack">Suspend</button>
+        </form>
+      </div>
+    </div>
+
+    <form hx-post="/admin/epc/subscribers/{{IMSI_ENC}}/resume" hx-target="#res-resume" hx-swap="innerHTML">
+      <input type="hidden" name="csrf" value="{{CSRF}}"/>
+      <button class="btn" type="submit">Resume</button>
+    </form>
+
+    <div class="epc-danger" x-data="epcConfirm()">
+      <button type="button" class="btn btn-danger" @click="toggle()"
+              x-text="open ? 'Cancel' : 'Delete…'">Delete…</button>
+      <div x-show="open" style="margin-top:.5rem;max-width:28rem">
+        <form hx-post="/admin/epc/subscribers/{{IMSI_ENC}}/delete" hx-target="#res-delete" hx-swap="innerHTML">
+          <input type="hidden" name="csrf" value="{{CSRF}}"/>
+          <p class="hint">The UE is detached and <strong>every row</strong> is deleted (profile, APN, secret,
+            IMS identity). This cannot be undone.</p>
+          <label><input type="checkbox" name="confirm" value="delete" x-model="ack"/> I understand this is permanent.</label>
+          <button class="btn btn-danger" type="submit" :disabled="!ack">Delete subscriber</button>
+        </form>
+      </div>
+    </div>
+
+    <div class="epc-danger" x-data="epcConfirm()">
+      <button type="button" class="btn btn-danger" @click="toggle()"
+              x-text="open ? 'Cancel' : 'Change SIM…'">Change SIM…</button>
+      <div x-show="open" style="margin-top:.5rem;max-width:32rem">
+        <form hx-post="/admin/epc/subscribers/{{IMSI_ENC}}/sim" hx-target="#res-sim" hx-swap="innerHTML"
+              style="display:grid;gap:.5rem">
+          <input type="hidden" name="csrf" value="{{CSRF}}"/>
+          <p class="hint">The UE is detached. A new IMSI renames every row; new keys replace the stored Ki / OPc.</p>
+          <label>New IMSI (optional) <input name="newImsi" class="mono"/></label>
+          <label>Ki (32 hex) <input name="ki" type="password" class="mono" autocomplete="off"/></label>
+          <label>OPc (32 hex) <input name="opc" type="password" class="mono" autocomplete="off"/></label>
+          <label>AMF (4 hex) <input name="amf" class="mono" autocomplete="off"/></label>
+          <label><input type="checkbox" name="resetSqn" value="true"/> Reset SQN</label>
+          <label><input type="checkbox" name="confirm" value="detach" x-model="ack"/> I understand the UE is detached.</label>
+          <button class="btn btn-danger" type="submit" :disabled="!ack">Change SIM</button>
+        </form>
+      </div>
+    </div>
+  </div>
+  <div id="res-suspend"></div>
+  <div id="res-resume"></div>
+  <div id="res-delete"></div>
+  <div id="res-sim"></div>
+</section>
+
+<section class="panel">
+  <h2>APN profiles</h2>
+  {{APN_ROWS}}
+  <h3>Add / replace APN</h3>
+  <form hx-post="/admin/epc/subscribers/{{IMSI_ENC}}/apn" hx-target="#res-apn" hx-swap="innerHTML"
+        style="display:grid;gap:.5rem;max-width:44rem">
+    <input type="hidden" name="csrf" value="{{CSRF}}"/>
+    <div class="epc-form-grid">
+      <label>APN <input name="apn" class="mono" required placeholder="internet"/></label>
+      <label>PDN type <select name="pdnType"><option>IPV4V6</option><option>IPV4</option><option>IPV6</option></select></label>
+      <label>QCI <input name="qci" class="mono" value="9"/></label>
+      <label>ARP priority <input name="arpPriority" class="mono" value="8"/></label>
+      <label>APN AMBR UL bps <input name="apnAmbrUlBps" class="mono" value="100000000"/></label>
+      <label>APN AMBR DL bps <input name="apnAmbrDlBps" class="mono" value="100000000"/></label>
+      <label>Charging characteristics <input name="chargingCharacteristics" class="mono" value="0"/></label>
+    </div>
+    <label><input type="checkbox" name="preemptionCapability" value="true"/> Preemption capability</label>
+    <label><input type="checkbox" name="preemptionVulnerability" value="true" checked/> Preemption vulnerability</label>
+    <label><input type="checkbox" name="defaultApn" value="true"/> Make this the default APN</label>
+    <button class="btn btn-primary" type="submit">Save APN profile</button>
+  </form>
+  <div id="res-apn"></div>
+</section>
+
+<section class="panel">
+  <h2>IMS identity / iFC</h2>
+  <form hx-post="/admin/epc/subscribers/{{IMSI_ENC}}/ims" hx-target="#res-ims" hx-swap="innerHTML"
+        style="display:grid;gap:.5rem;max-width:44rem">
+    <input type="hidden" name="csrf" value="{{CSRF}}"/>
+    <label>IMPI <input name="impi" class="mono" value="{{IMPI}}"/></label>
+    <label>IMPU (comma or newline separated) <textarea name="impus" class="mono" rows="3">{{IMPUS}}</textarea></label>
+    <label>iFC / service profile JSON <textarea name="serviceProfileJson" class="mono" rows="4">{{SERVICE_PROFILE}}</textarea></label>
+    <button class="btn btn-primary" type="submit">Save IMS identity</button>
+  </form>
+  <div id="res-ims"></div>
+</section>

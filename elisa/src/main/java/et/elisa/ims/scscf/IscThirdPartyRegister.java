@@ -1,21 +1,26 @@
 package et.elisa.ims.scscf;
 
+import com.microjainslee.api.RaCommandPort;
+import com.microjainslee.ra.sipservlet.command.SendRegister;
 import et.elisa.ims.config.ImsRoleFlags;
-import et.elisa.esl.EslClient;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.List;
+import java.util.UUID;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-
 /**
- * Third-party REGISTER toward FreeSWITCH AS after S-CSCF 200 OK (lab: ESL notify / sofia status).
+ * Third-party REGISTER toward the AS(es) of the initial Filter Criteria after the S-CSCF
+ * answered the REGISTER (TS 24.229 §5.4.1.7).
  *
- * <p>The ESL calls (a fresh ESL session each, 2 s read timeout, plus a sofia profile rescan) used
- * to run on the SBB event thread before the 200 OK: the UE saw its 200 ~3 s after the SAA and
- * retransmitted REGISTER meanwhile. They now run on a virtual thread after the 200 is sent, and
- * concurrent registrations coalesce into one refresh in flight plus at most one follow-up.
+ * <p>For each AS in the ordered iFC chain the S-CSCF sends a REGISTER whose Request-URI is the
+ * AS's SIP URI (a), From is the S-CSCF's SIP URI (b), To is a non-barred public user identity
+ * of the processed service profile (c), Contact is the S-CSCF's SIP URI (d) and Expires carries
+ * the value the S-CSCF returned in the 200 (OK) (e), or zero for a deregistration (f). A
+ * REGISTER command is a fast, non-blocking hand-off to the RA, so it runs on the SBB thread
+ * after the UE already has its 200 OK — there is no ESL cache flush and no delay in front of
+ * the registration answer.</p>
  */
 @ApplicationScoped
 public class IscThirdPartyRegister {
@@ -24,49 +29,42 @@ public class IscThirdPartyRegister {
 
     @Inject ImsRoleFlags roles;
     @Inject IscAsRouter isc;
-    @Inject EslClient esl;
 
-    private final AtomicBoolean running = new AtomicBoolean();
-    private final AtomicBoolean again = new AtomicBoolean();
+    private volatile RaCommandPort sipRa;
 
-    public void notifyAs(String impu, String contact, int expires) {
+    /** Wire the SIP RA command port (the RA is not a CDI bean; the bootstrap binds it). */
+    public void bindSip(RaCommandPort port) {
+        this.sipRa = port;
+    }
+
+    /**
+     * Send a third-party REGISTER to every AS of {@code ifcJson} (TS 24.229 §5.4.1.7).
+     *
+     * @param impu    the public user identity in the To header field
+     * @param ifcJson the iFC JSON of the processed service profile (may be {@code null}/blank
+     *                for the lab default AS)
+     * @param expires the value returned in the 200 (OK) (e), or 0 for a deregistration (f)
+     */
+    public void notifyAs(String impu, String ifcJson, int expires) {
         if (roles == null || !roles.scscf()) {
             return;
         }
-        if (LOG.isDebugEnabled()) {
-            LOG.debug("ISC third-party REGISTER notify as={} impu={} contact={} expires={}",
-                    isc.asUri(), impu, contact, expires);
+        RaCommandPort p = sipRa;
+        if (p == null) {
+            LOG.warn("[S-CSCF] sip RA not bound — third-party REGISTER dropped impu={}", impu);
+            return;
         }
-        again.set(true);
-        if (running.compareAndSet(false, true)) {
-            Thread.ofVirtual().name("isc-as-refresh").start(this::drain);
-        }
-    }
-
-    private void drain() {
-        try {
-            while (again.getAndSet(false)) {
-                refreshAs();
+        List<String> ases = isc == null ? List.of() : isc.asChain(ifcJson);
+        for (String as : ases) {
+            if (as == null || as.isBlank()) {
+                continue;
             }
-        } finally {
-            running.set(false);
-        }
-        // A notify that raced the exit above starts the next round.
-        if (again.get() && running.compareAndSet(false, true)) {
-            Thread.ofVirtual().name("isc-as-refresh").start(this::drain);
-        }
-    }
-
-    /** Soft path: refresh FS directory / xml_curl cache when ESL is live (lab AS notify). */
-    void refreshAs() {
-        try {
-            if (esl.live()) {
-                esl.api("xml_flush_cache");
-                // Hint sofia reload profile so AS sees new contact bindings sooner
-                esl.bgapi("sofia profile internal rescan");
-            }
-        } catch (RuntimeException e) {
-            LOG.warn("ISC AS refresh failed: {}", e.toString());
+            // §5.4.1.7 a) Request-URI = AS URI, b) From = S-CSCF URI, c) To = non-barred IMPU,
+            // d) Contact = S-CSCF URI, e)/f) Expires = the registration value (or 0).
+            String callId = "3pr-" + UUID.randomUUID();
+            p.sendCommand(new SendRegister(callId, as, roles.scscfUri(), impu, roles.scscfUri(),
+                    expires, java.util.Map.of()));
+            LOG.debug("[S-CSCF] third-party REGISTER impu={} as={} expires={}", impu, as, expires);
         }
     }
 }

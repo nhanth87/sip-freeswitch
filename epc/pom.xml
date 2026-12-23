@@ -26,6 +26,12 @@
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <maven.compiler.release>25</maven.compiler.release>
     <microjainslee.version>1.2.2-SNAPSHOT</microjainslee.version>
+    <!-- Delete Bearer Command (66) / Failure Indication (67) codec: ra-gtpv2c 1.2.4-p1 (w45) -->
+    <ra-gtpv2c.version>1.2.4-p1-SNAPSHOT</ra-gtpv2c.version>
+    <!-- Cx Experimental-Result encoding + uncorrelated-answer discard: w38 ra-diameter -->
+    <ra-diameter.version>1.2.4-p1-SNAPSHOT</ra-diameter.version>
+    <!-- ra-pfcp codec completion (type-83/QER/SDF/Update-URR): w37 -->
+    <ra-pfcp.version>1.2.4-p1-SNAPSHOT</ra-pfcp.version>
     <junit.version>5.11.4</junit.version>
     <log4j.version>2.26.1</log4j.version>
     <surefire.version>3.5.4</surefire.version>
@@ -55,12 +61,12 @@
       <dependency>
         <groupId>com.microjainslee</groupId>
         <artifactId>ra-gtpv2c</artifactId>
-        <version>${microjainslee.version}</version>
+        <version>${ra-gtpv2c.version}</version>
       </dependency>
       <dependency>
         <groupId>com.microjainslee</groupId>
         <artifactId>ra-pfcp</artifactId>
-        <version>${microjainslee.version}</version>
+        <version>${ra-pfcp.version}</version>
       </dependency>
       <dependency>
         <groupId>et.epc</groupId>
@@ -126,7 +132,7 @@
       <dependency>
         <groupId>com.microjainslee</groupId>
         <artifactId>ra-diameter</artifactId>
-        <version>${microjainslee.version}</version>
+        <version>${ra-diameter.version}</version>
         <exclusions>
           <!-- Log4j2-only policy (owner mandate 2026-08-26): jdiameter/sctp legacy
                log4j1 backends banned reactor-wide — their slf4j/log4j1 calls route

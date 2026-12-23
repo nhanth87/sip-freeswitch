@@ -13,6 +13,7 @@ import jakarta.ws.rs.HeaderParam;
 import jakarta.ws.rs.POST;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.Produces;
+import jakarta.ws.rs.QueryParam;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
@@ -21,6 +22,7 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 /**
  * MVNO console: one page whose panels follow the caller's level — ADMIN (every tenant +
@@ -35,15 +37,28 @@ public class MvnoAdminRoutes {
     @Inject AdminNavRenderer nav;
     @Inject MvnoService mvno;
 
+    @ConfigProperty(name = "sf.admin.api-key")
+    String apiKey;
+
     @GET
     @Path("/mvno")
     @Produces(MediaType.TEXT_HTML)
-    public Response page(@HeaderParam("Cookie") String cookie) {
+    public Response page(@HeaderParam("Cookie") String cookie,
+                         @QueryParam("error") String error,
+                         @QueryParam("created") String created,
+                         @QueryParam("saved") String saved) {
         PortalAuthService.Session s = auth.resolve(cookie).orElse(null);
         if (s == null) {
             return Response.seeOther(URI.create("/admin/login")).build();
         }
         Map<String, String> vars = nav.vars(s, "/admin/mvno");
+        if (s.mustChangePassword()) {
+            // W15: a session on the bootstrap credential may only change the password.
+            return Response.seeOther(URI.create("/admin/account")).build();
+        }
+        vars.put("{{CSRF_TOKEN}}", AdminAccess.csrfToken(
+                new AdminAccess.Principal(s, false), apiKey));
+        AdminNotices.fill(vars, error, created != null && !created.isBlank() ? created : saved);
         String level = s.isAdmin() ? "ADMIN" : s.isGd() ? "GD" : s.isUser() ? "USER" : s.role();
         vars.put("{{LEVEL}}", AdminPageRenderer.esc(level));
         vars.put("{{TENANT}}", AdminPageRenderer.esc(s.tenantId() == null ? "—" : s.tenantId()));
@@ -140,8 +155,11 @@ public class MvnoAdminRoutes {
                                @FormParam("enabled") String enabled,
                                @FormParam("maxCps") String maxCps,
                                @FormParam("msisdnPrefix") String msisdnPrefix,
-                               @FormParam("iscAsUri") String iscAsUri) {
+                               @FormParam("iscAsUri") String iscAsUri,
+                               @FormParam("csrf") String csrf,
+                               @HeaderParam("X-SF-CSRF") String csrfHeader) {
         PortalAuthService.Session s = session(cookie);
+        AdminAccess.requireCsrf(new AdminAccess.Principal(s, false), csrf, csrfHeader);
         try {
             mvno.saveTenant(s, new MvnoService.TenantForm(tenantId, name, description,
                     "true".equalsIgnoreCase(enabled) || "on".equalsIgnoreCase(enabled),
@@ -161,8 +179,11 @@ public class MvnoAdminRoutes {
                                @FormParam("role") String role,
                                @FormParam("tenantId") String tenantId,
                                @FormParam("msisdn") String msisdn,
-                               @FormParam("displayName") String displayName) {
+                               @FormParam("displayName") String displayName,
+                               @FormParam("csrf") String csrf,
+                               @HeaderParam("X-SF-CSRF") String csrfHeader) {
         PortalAuthService.Session s = session(cookie);
+        AdminAccess.requireCsrf(new AdminAccess.Principal(s, false), csrf, csrfHeader);
         try {
             mvno.createUser(s, username, password, role, tenantId, msisdn, displayName);
             return back("created=" + enc(username));
@@ -172,7 +193,12 @@ public class MvnoAdminRoutes {
     }
 
     private PortalAuthService.Session session(String cookie) {
-        return auth.resolve(cookie).orElseThrow(() -> new WebApplicationException(Response.Status.UNAUTHORIZED));
+        PortalAuthService.Session s = auth.resolve(cookie)
+                .orElseThrow(() -> new WebApplicationException(Response.Status.UNAUTHORIZED));
+        if (s.mustChangePassword()) {
+            throw AdminAccess.forbidden("set a new password first (/admin/account)");
+        }
+        return s;
     }
 
     private static Response back(String query) {

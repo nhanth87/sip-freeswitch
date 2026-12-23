@@ -6,6 +6,7 @@ import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
@@ -55,6 +56,17 @@ public class ImsSecretMigrator {
                 while (rs.next()) {
                     legacy.add(new String[]{rs.getString(1), rs.getString(2), rs.getString(3)});
                 }
+            } catch (SQLException e) {
+                // Concurrent-boot race (REVIEW-20261219-0727 finding 3, P1-35):
+                // a peer node passed columnExists, wrapped every legacy row and
+                // dropped the columns between our check and this SELECT. The
+                // peer's wrap precedes its DROP in the same code path, so a
+                // vanished column here means the work is already done.
+                if (isUndefinedColumn(e) && !columnExists(c, "ims_subscriber", "ki")) {
+                    LOG.info("ImsSecretMigrator: plaintext columns dropped by a peer node, nothing to do");
+                    return 0;
+                }
+                throw e;
             }
             if (!legacy.isEmpty()) {
                 // Fail-closed BEFORE touching anything when KEK cannot unwrap later.
@@ -79,6 +91,11 @@ public class ImsSecretMigrator {
         } catch (Exception e) {
             throw new IllegalStateException("ImsSecretMigrator failed — refusing plaintext-at-rest boot", e);
         }
+    }
+
+    /** PostgreSQL undefined_column (42703): the column a peer node just dropped. */
+    static boolean isUndefinedColumn(SQLException e) {
+        return e != null && "42703".equals(e.getSQLState());
     }
 
     private static boolean columnExists(Connection c, String table, String column)

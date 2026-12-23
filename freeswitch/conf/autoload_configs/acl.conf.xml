@@ -7,7 +7,13 @@
     <list name="domains" default="deny">
       <node type="allow" domain="$${domain}"/>
     </list>
-    <!-- ESL from scscf on Docker rfc1918 + fs_cli loopback (FS 1.10+ loopback-only default). -->
+    <!-- ESL from scscf on Docker rfc1918 + fs_cli loopback (compose healthcheck runs
+         fs_cli inside this container). W15 tried apply-inbound-acl=localnet.auto, but
+         localnet.auto does not include 127.0.0.1 → the healthcheck was rejected on the
+         wire (logs-up-20261219-121920: 'IP 127.0.0.1 Rejected by acl "localnet.auto"'),
+         so the esl_lab list is restored. Loopback-only access is container-local, i.e.
+         already FreeSWITCH-owner equivalent; production should narrow the RFC1918
+         allows to the S-CSCF addresses. -->
     <list name="esl_lab" default="deny">
       <node type="allow" cidr="127.0.0.1/32"/>
       <node type="allow" cidr="10.0.0.0/8"/>

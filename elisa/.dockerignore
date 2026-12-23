@@ -2,6 +2,7 @@
 *
 !Dockerfile
 !docker-entrypoint.sh
+!jvm-aot.sh
 !target/
 !target/quarkus-app/
 !target/quarkus-app/**

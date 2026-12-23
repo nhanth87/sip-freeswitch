@@ -2,6 +2,8 @@ package et.elisa.cluster;
 
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
+import et.elisa.bootstrap.StartupOrder;
+import io.quarkus.runtime.Startup;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import java.util.Optional;
@@ -11,6 +13,7 @@ import org.apache.logging.log4j.Logger;
 
 
 /** C1/C4: IMPU → home S-CSCF node id (registration sticky). Shared cluster plane. */
+@Startup(StartupOrder.BEFORE_BOOTSTRAP)
 @ApplicationScoped
 public class RegistrationHomeStore {
 
@@ -26,7 +29,7 @@ public class RegistrationHomeStore {
             return;
         }
         cache = cluster.cache(ElisaInfinispanManager.CACHE_REG_HOME);
-        LOG.info("RegistrationHomeStore ready mode=%s", cluster.modeLabel());
+        LOG.info("RegistrationHomeStore ready mode={}", cluster.modeLabel());
     }
 
     @PreDestroy

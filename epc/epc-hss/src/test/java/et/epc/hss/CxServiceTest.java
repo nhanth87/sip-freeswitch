@@ -20,10 +20,20 @@ class CxServiceTest {
                 List.of(ApnConfig.internet()), "internet", QosProfile.pilotDefault(), 0);
     }
 
-    @Test
-    void assignThenLocate() {
+    /**
+     * Subscriber with the IMPU {@code sip:user@ims.lab} provisioned. The Cx identity checks
+     * (TS 29.228 §6.3.1 steps 1-3) need both identities to exist and be associated.
+     */
+    private static HeapHssRepository repoWithImpu() {
         HeapHssRepository repo = new HeapHssRepository();
         repo.save(new SubscriberRecord(profile(), 0));
+        repo.saveImsIdentity(IMSI, "user@ims.lab", List.of("sip:user@ims.lab"), "{}");
+        return repo;
+    }
+
+    @Test
+    void assignThenLocate() {
+        HeapHssRepository repo = repoWithImpu();
         CxService cx = new CxService(repo);
         assertEquals("sip:scscf.ims.lab:5060", cx.assignScscf(IMSI, "sip:scscf.ims.lab:5060"));
         assertEquals("sip:scscf.ims.lab:5060", cx.locatedScscf(IMSI));
@@ -31,8 +41,7 @@ class CxServiceTest {
 
     @Test
     void assignOverwrites() {
-        HeapHssRepository repo = new HeapHssRepository();
-        repo.save(new SubscriberRecord(profile(), 0));
+        HeapHssRepository repo = repoWithImpu();
         CxService cx = new CxService(repo);
         cx.assignScscf(IMSI, "sip:one");
         cx.assignScscf(IMSI, "sip:two");
@@ -47,8 +56,7 @@ class CxServiceTest {
 
     @Test
     void doesNotTouchServingMme() {
-        HeapHssRepository repo = new HeapHssRepository();
-        repo.save(new SubscriberRecord(profile(), 0));
+        HeapHssRepository repo = repoWithImpu();
         repo.setServingMme(IMSI, "mme.a");
         CxService cx = new CxService(repo);
         cx.assignScscf(IMSI, "sip:scscf");
@@ -61,8 +69,7 @@ class CxServiceTest {
 
     @Test
     void sarRegistrationPersistsRegisteredStateAndScscf() {
-        HeapHssRepository repo = new HeapHssRepository();
-        repo.save(new SubscriberRecord(profile(), 0));
+        HeapHssRepository repo = repoWithImpu();
         CxService cx = new CxService(repo);
 
         CxService.CxResult r = cx.sar(IMSI.digits(), "sip:user@ims.lab",
@@ -79,8 +86,7 @@ class CxServiceTest {
 
     @Test
     void sarReRegistrationKeepsRegisteredState() {
-        HeapHssRepository repo = new HeapHssRepository();
-        repo.save(new SubscriberRecord(profile(), 0));
+        HeapHssRepository repo = repoWithImpu();
         CxService cx = new CxService(repo);
 
         cx.sar(IMSI.digits(), "sip:user@ims.lab", "sip:scscf-a.ims.lab:5060", CxAvp.SAT_REGISTRATION);
@@ -93,8 +99,7 @@ class CxServiceTest {
 
     @Test
     void rtrPersistsNotRegisteredAndClearsScscf() {
-        HeapHssRepository repo = new HeapHssRepository();
-        repo.save(new SubscriberRecord(profile(), 0));
+        HeapHssRepository repo = repoWithImpu();
         CxService cx = new CxService(repo);
         cx.sar(IMSI.digits(), "sip:user@ims.lab", "sip:scscf-a.ims.lab:5060", CxAvp.SAT_REGISTRATION);
 
@@ -110,8 +115,7 @@ class CxServiceTest {
 
     @Test
     void sarPlainDeregistrationPersistsNotRegistered() {
-        HeapHssRepository repo = new HeapHssRepository();
-        repo.save(new SubscriberRecord(profile(), 0));
+        HeapHssRepository repo = repoWithImpu();
         CxService cx = new CxService(repo);
         cx.sar(IMSI.digits(), "sip:user@ims.lab", "sip:scscf-a.ims.lab:5060", CxAvp.SAT_REGISTRATION);
 
@@ -123,10 +127,22 @@ class CxServiceTest {
         assertNull(repo.locateScscf(IMSI));
     }
 
+    /** TS 29.229 §6.3.15 value 11: too-much-data is a full deregistration, not a no-op. */
     @Test
-    void sarStoreServerNameDeregistrationKeepsUnregisteredWithServer() {
-        HeapHssRepository repo = new HeapHssRepository();
-        repo.save(new SubscriberRecord(profile(), 0));
+    void sarTooMuchDataDeregistrationPersistsNotRegistered() {
+        HeapHssRepository repo = repoWithImpu();
+        CxService cx = new CxService(repo);
+        cx.sar(IMSI.digits(), "sip:user@ims.lab", "sip:scscf-a.ims.lab:5060", CxAvp.SAT_REGISTRATION);
+
+        cx.sar(IMSI.digits(), "sip:user@ims.lab", null, 11);
+        SubscriberRecord rec = repo.find(IMSI).orElseThrow();
+        assertEquals(CxService.STATE_NOT_REGISTERED, rec.impuRegState());
+        assertNull(rec.scscfUri());
+        assertNull(repo.locateScscf(IMSI));
+    }
+
+    @Test
+    void sarStoreServerNameDeregistrationKeepsUnregisteredWithServer() {        HeapHssRepository repo = repoWithImpu();
         CxService cx = new CxService(repo);
         cx.sar(IMSI.digits(), "sip:user@ims.lab", "sip:scscf-a.ims.lab:5060", CxAvp.SAT_REGISTRATION);
 
@@ -140,8 +156,7 @@ class CxServiceTest {
 
     @Test
     void sarUnregisteredUserStoresServerNameAsUnregistered() {
-        HeapHssRepository repo = new HeapHssRepository();
-        repo.save(new SubscriberRecord(profile(), 0));
+        HeapHssRepository repo = repoWithImpu();
         CxService cx = new CxService(repo);
 
         // TS 29.228 UNREGISTERED_USER: HSS stores the Server-Name; user stays UNREGISTERED.
@@ -156,8 +171,7 @@ class CxServiceTest {
 
     @Test
     void lirReflectsRegistrationState() {
-        HeapHssRepository repo = new HeapHssRepository();
-        repo.save(new SubscriberRecord(profile(), 0));
+        HeapHssRepository repo = repoWithImpu();
         repo.saveImsIdentity(IMSI, "impi@001.01", List.of("sip:user@001.01"), "{}");
         CxService cx = new CxService(repo);
 

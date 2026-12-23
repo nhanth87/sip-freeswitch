@@ -80,6 +80,7 @@ class HssLinksTest {
         assertEquals(6, c.ss7().localSsn(), "HLR");
         assertEquals(7, c.ss7().remoteSsn(), "VLR");
         assertEquals("127.0.0.1", c.ss7().hostIp());
+        assertEquals("", c.ss7().hlrNumber(), "no HLR number is invented when it is not configured");
 
         assertEquals("127.0.0.1", c.sbi().host());
         assertEquals(7777, c.sbi().port());
@@ -108,6 +109,8 @@ class HssLinksTest {
         assertThrows(IllegalArgumentException.class, () -> load(HssLinks.SS7_LOCAL_SSN, "300"));
         assertThrows(IllegalArgumentException.class, () -> load(HssLinks.SBI_RESPONSE_TIMEOUT_MS, "-1"));
         assertThrows(IllegalArgumentException.class, () -> load(HssLinks.DIAMETER_PEERS, "nohostport"));
+        assertThrows(IllegalArgumentException.class, () -> load(HssLinks.SS7_HLR_NUMBER, "12x4"));
+        assertThrows(IllegalArgumentException.class, () -> load(HssLinks.SS7_HLR_NUMBER, "1234567890123456"));
     }
 
     // ---------------------------------------------------------------- Diameter
@@ -156,7 +159,8 @@ class HssLinksTest {
                 HssLinks.SS7_OPC, "4001",
                 HssLinks.SS7_DPC, "4002",
                 HssLinks.SS7_ROUTING_CONTEXT, "7",
-                HssLinks.SS7_NETWORK_APPEARANCE, "8");
+                HssLinks.SS7_NETWORK_APPEARANCE, "8",
+                HssLinks.SS7_HLR_NUMBER, "001010000002");
         assertEquals(EnumSet.of(HssApp.Face.SS7), c.faces());
         Ss7RaConfig ra = c.ss7().toRaConfig();
         assertEquals("SCTP", ra.ipChannelType());
@@ -172,6 +176,7 @@ class HssLinksTest {
         assertEquals(4002, ra.destinationPointCode());
         assertEquals(7L, ra.routingContext());
         assertEquals(8L, ra.networkAppearance());
+        assertEquals("001010000002", c.ss7().hlrNumber());
     }
 
     @Test

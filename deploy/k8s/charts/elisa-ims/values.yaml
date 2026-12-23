@@ -14,8 +14,6 @@ javaOpts: "-Djava.net.preferIPv4Stack=true -Xms64m -Xmx320m -XX:+UseSerialGC"
 #                turn-username, turn-password
 dbSecret: elisa-db
 labSecret: elisa-lab
-# Lab only: admin/admin dev login on the admin UI.
-adminDevLogin: true
 
 resources:
   requests: {cpu: 50m, memory: 400Mi}
@@ -79,6 +77,7 @@ scscf:
     SF_IMS_SCSCF: "true"
     # In-process HSS-lite reads the same Postgres (as in docker-compose.services.yml).
     SF_IMS_HSS: "true"
+    SF_IMS_HSS_MODE: embedded
     SF_IMS_CX_ENABLED: "true"
     SF_IMS_CX_DEST_HOST: hss
     SF_IMS_CX_DEST_REALM: ims.lab

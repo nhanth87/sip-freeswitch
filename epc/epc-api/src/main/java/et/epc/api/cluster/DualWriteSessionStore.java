@@ -1,5 +1,6 @@
 package et.epc.api.cluster;
 
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.Executor;
@@ -46,6 +47,15 @@ public final class DualWriteSessionStore implements SessionStore {
         return hot.size();
     }
 
+    /**
+     * The hot store's view: the durable sink is a write-behind copy of the same checkpoints, so
+     * unioning both would list one session twice (and the sink may lag a removal).
+     */
+    @Override
+    public List<SessionCheckpoint> list() {
+        return hot.list();
+    }
+
     @Override
     public Optional<SessionCheckpoint> findByS11cTeid(int s11cTeid) {
         Optional<SessionCheckpoint> hotHit = hot.findByS11cTeid(s11cTeid);
@@ -56,11 +66,38 @@ public final class DualWriteSessionStore implements SessionStore {
     }
 
     @Override
+    public List<SessionCheckpoint> findAllByS11cTeid(int s11cTeid) {
+        List<SessionCheckpoint> hotHit = hot.findAllByS11cTeid(s11cTeid);
+        if (!hotHit.isEmpty()) {
+            return hotHit;
+        }
+        return durable.findAllByS11cTeid(s11cTeid);
+    }
+
+    @Override
     public Optional<SessionCheckpoint> findByS5cTeid(int s5cTeid) {
         Optional<SessionCheckpoint> hotHit = hot.findByS5cTeid(s5cTeid);
         if (hotHit.isPresent()) {
             return hotHit;
         }
         return durable.findByS5cTeid(s5cTeid);
+    }
+
+    @Override
+    public Optional<SessionCheckpoint> findByImsi(String imsiDigits, String role) {
+        Optional<SessionCheckpoint> hotHit = hot.findByImsi(imsiDigits, role);
+        if (hotHit.isPresent()) {
+            return hotHit;
+        }
+        return durable.findByImsi(imsiDigits, role);
+    }
+
+    @Override
+    public Optional<SessionCheckpoint> findByPfcpSeid(long pfcpSeid, String role) {
+        Optional<SessionCheckpoint> hotHit = hot.findByPfcpSeid(pfcpSeid, role);
+        if (hotHit.isPresent()) {
+            return hotHit;
+        }
+        return durable.findByPfcpSeid(pfcpSeid, role);
     }
 }

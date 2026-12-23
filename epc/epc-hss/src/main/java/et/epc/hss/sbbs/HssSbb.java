@@ -89,7 +89,7 @@ public abstract class HssSbb extends CmpBackedSbb implements SleeEventHandler {
         // H-R2: every request path answers. Any failure below (JDBC error, malformed AVPs,
         // unknown command) is answered 5012 DIAMETER_UNABLE_TO_COMPLY (RFC 6733 §7.1.5)
         // with the request's hop-by-hop / end-to-end ids, so the peer never waits for its
-        // own timer. AUTS MAC-S failures are answered 4181 inside the services, not here.
+        // own timer. S6a AUTS MAC-S failures use 4181; Cx MAR failures use TS 29.228 §6.3.1's 5012.
         SendDiameterAnswer answer;
         try {
             setSessionId(req.sessionId());
@@ -106,9 +106,7 @@ public abstract class HssSbb extends CmpBackedSbb implements SleeEventHandler {
         } catch (RuntimeException | LinkageError failed) {
             LOG.warn("[HSS] app={} cmd={} imsi=***{} failed: {}", req.applicationId(),
                     req.commandCode(), imsiSuffix(req), failed.getClass().getName());
-            answer = SendDiameterAnswer.error(
-                    req.sessionId(), req.applicationId(), req.commandCode(),
-                    req.hopByHopId(), req.endToEndId(), 5012L);
+            answer = answerError(req, 5012L);
         }
         RaCommandPort port = diameterRa;
         if (port != null && answer != null) {
@@ -118,6 +116,9 @@ public abstract class HssSbb extends CmpBackedSbb implements SleeEventHandler {
                 LOG.warn("[HSS] app={} cmd={} imsi=***{} answer not sent: {}", req.applicationId(),
                         req.commandCode(), imsiSuffix(req), sendFailed.getClass().getName());
             }
+        } else if (answer != null) {
+            LOG.error("[HSS] app={} cmd={} session={} answer not sent: diameter-ra is unbound",
+                    req.applicationId(), req.commandCode(), req.sessionId());
         }
     }
 
@@ -143,8 +144,7 @@ public abstract class HssSbb extends CmpBackedSbb implements SleeEventHandler {
 
     private SendDiameterAnswer cx(DiameterRequestEvent req) {
         if (cx == null) {
-            return SendDiameterAnswer.error(req.sessionId(), CX, req.commandCode(),
-                    req.hopByHopId(), req.endToEndId(), 3002L);
+            return answerError(req, 3002L);
         }
         Map<Integer, String> avps = req.avps() == null ? Map.of() : req.avps();
         String impi = str(avps, CxAvp.USER_NAME);
@@ -156,8 +156,12 @@ public abstract class HssSbb extends CmpBackedSbb implements SleeEventHandler {
             case 302 -> cx.lir(impu);
             case 303 -> {
                 int requestedItems = parseInt(avps, CxAvp.SIP_NUMBER_AUTH_ITEMS, 1);
-                byte[][] resync = extractMarResync(avps, req.avpsStructured());
-                yield cx.mar(impi, impu, requestedItems, resync[0], resync[1]);
+                byte[][] resync = CxService.resync(req.avpsStructured());
+                // Server-Name and the dialogue's Origin-Host/Realm are stored at MAR
+                // (TS 29.228 §6.3.1 step 5, §8.1.1) and used for the resync name check (step 4).
+                yield cx.mar(impi, impu, str(avps, CxAvp.SERVER_NAME),
+                        req.originHost(), req.originRealm(),
+                        requestedItems, resync[0], resync[1]);
             }
             case 304 -> cx.rta();
             case 305 -> cx.ppa();
@@ -192,15 +196,26 @@ public abstract class HssSbb extends CmpBackedSbb implements SleeEventHandler {
         if (cx != null) {
             cx.withSender(cmd -> {
                 RaCommandPort p = diameterRa;
-                if (p != null) {
-                    p.sendCommand(cmd);
+                if (p == null) {
+                    throw new IllegalStateException("Cx push cannot be emitted: diameter-ra is unbound");
                 }
+                p.sendCommand(cmd);
             });
         }
     }
 
     private static SendDiameterAnswer toCxAnswer(DiameterRequestEvent req, CxService.CxResult r) {
         return r.toAnswer(req.sessionId(), req.commandCode(), req.hopByHopId(), req.endToEndId());
+    }
+
+    /** Cx answer envelope (TS 29.229 §6.1 tables): VSA-Id and Auth-Session-State are mandatory. */
+    private static SendDiameterAnswer answerError(DiameterRequestEvent req, long resultCode) {
+        if (req.applicationId() == CX) {
+            return CxService.CxResult.error(resultCode)
+                    .toAnswer(req.sessionId(), req.commandCode(), req.hopByHopId(), req.endToEndId());
+        }
+        return SendDiameterAnswer.error(req.sessionId(), req.applicationId(), req.commandCode(),
+                req.hopByHopId(), req.endToEndId(), resultCode);
     }
 
     // HELPERS
@@ -219,57 +234,6 @@ public abstract class HssSbb extends CmpBackedSbb implements SleeEventHandler {
             return Integer.parseInt(v.trim());
         } catch (NumberFormatException nfe) {
             return fallback;
-        }
-    }
-
-    /**
-     * MAR resync extraction (TS 29.228 §6.3.3): a resync MAR carries SIP-Auth-Data-Item
-     * with SIP-Authorization = RAND‖AUTS (30 octets). Returns {@code {rand, auts)}, or
-     * {@code {null, auts}} when only the 14-octet AUTS is present (missing RAND), or
-     * {@code {null, null}} when there is no resync material. Hex flat values and both
-     * hex-string and raw-octet structured leaves are accepted.
-     */
-    private static byte[][] extractMarResync(Map<Integer, String> avps,
-                                             List<com.microjainslee.ra.diameter.avp.DiameterAvp> structured) {
-        byte[] authz = null;
-        if (structured != null) {
-            for (com.microjainslee.ra.diameter.avp.DiameterAvp item : structured) {
-                if (item.code() == CxAvp.SIP_AUTH_DATA_ITEM) {
-                    for (com.microjainslee.ra.diameter.avp.DiameterAvp leaf : item.children()) {
-                        if (leaf.code() == CxAvp.SIP_AUTHORIZATION) {
-                            authz = leaf.asOctets() != null ? leaf.asOctets() : tryHex(leaf.asUtf8());
-                        }
-                    }
-                }
-            }
-        }
-        if (authz == null) {
-            authz = tryHex(avps.get(CxAvp.SIP_AUTHORIZATION));
-        }
-        if (authz == null) {
-            return new byte[][] {null, null};
-        }
-        if (authz.length == 30) {
-            byte[] rand = new byte[16];
-            byte[] auts = new byte[14];
-            System.arraycopy(authz, 0, rand, 0, 16);
-            System.arraycopy(authz, 16, auts, 0, 14);
-            return new byte[][] {rand, auts};
-        }
-        if (authz.length == 14) {
-            return new byte[][] {null, authz};
-        }
-        return new byte[][] {null, null};
-    }
-
-    private static byte[] tryHex(String s) {
-        if (s == null || s.isBlank()) {
-            return null;
-        }
-        try {
-            return Bytes.parseHex(s.trim().replace(" ", ""));
-        } catch (IllegalArgumentException notHex) {
-            return null;
         }
     }
 

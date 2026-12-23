@@ -48,6 +48,15 @@ public class AdminNavRenderer {
     private static final Link[] NETWORK = {
             new Link("ICE/TURN", "/admin/ice", "·")
     };
+    /** EPC core console (W11) - ADMIN only, same pages as the EPC admin API. */
+    private static final Link[] EPC = {
+            new Link("Topology", "/admin/epc", "·"),
+            new Link("EPC subscribers", "/admin/epc/subscribers", "·"),
+            new Link("Live sessions", "/admin/epc/sessions", "·"),
+            new Link("PCC policy", "/admin/epc/policy", "·"),
+            new Link("EPC config", "/admin/epc/config", "·"),
+            new Link("EPC audit", "/admin/epc/audit", "·")
+    };
     private static final Link[] PORTAL = {
             new Link("MVNO", "/admin/mvno", "·"),
             new Link("Portal", "/admin/portal", "·")
@@ -72,7 +81,8 @@ public class AdminNavRenderer {
                 ? "<a class=\"btn btn-ghost\" href=\"/admin/login\">Login</a>"
                 : "<span class=\"hint mono\">" + AdminPageRenderer.esc(session.username()) + " · "
                         + AdminPageRenderer.esc(role) + "</span> "
-                        + "<a class=\"btn btn-ghost\" href=\"/admin/logout\">Logout</a>");
+                        + "<form method=\"post\" action=\"/admin/logout\" style=\"display:inline\">"
+                        + "<button type=\"submit\" class=\"btn btn-ghost\">Logout</button></form>");
         vars.put("{{ROLE}}", AdminPageRenderer.esc(role));
         vars.put("{{ACTIVE_PATH}}", AdminPageRenderer.esc(activePath == null ? "" : activePath));
         // legacy token used by older stubs
@@ -94,11 +104,16 @@ public class AdminNavRenderer {
         if (tenant) {
             group(sb, "Portal", PORTAL, active);
             group(sb, "Live", TENANT_LIVE, active);
+            // G3: tenant ICE read is granted, so the link must exist (and the route honour it).
+            group(sb, "Network", NETWORK, active);
         } else {
             group(sb, "Live", LIVE, active);
             if (operator) {
                 group(sb, "Management", MANAGEMENT, active);
                 group(sb, "Admin", filterAdmin(admin), active);
+                if (admin) {
+                    group(sb, "EPC", EPC, active);
+                }
                 group(sb, "Network", NETWORK, active);
             }
         }
@@ -141,6 +156,10 @@ public class AdminNavRenderer {
         }
         if ("/admin".equals(href)) {
             return "/admin".equals(active) || active.endsWith("/admin/index.html");
+        }
+        // The EPC topology page is the prefix of every other EPC page: exact match only.
+        if ("/admin/epc".equals(href)) {
+            return "/admin/epc".equals(active);
         }
         return active.equals(href) || active.startsWith(href + "/");
     }

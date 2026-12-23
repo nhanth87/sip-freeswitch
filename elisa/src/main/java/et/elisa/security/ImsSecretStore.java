@@ -28,8 +28,9 @@ public class ImsSecretStore {
     @Inject
     public ImsSecretStore(
             DataSource ds,
-            @ConfigProperty(name = "sf.ims.secret.kek-hex",
-                    defaultValue = "0f1e2d3c4b5a69788796a5b4c3d2e1f0") String kekHex) {
+            // W15: no default KEK in the tree — SF_IMS_SECRET_KEK_HEX is required
+            // (StartupSecrets refuses a missing or public value at start).
+            @ConfigProperty(name = "sf.ims.secret.kek-hex") String kekHex) {
         this.ds = ds;
         this.kek = ImsSecretCrypto.kekFromHex(kekHex);
     }

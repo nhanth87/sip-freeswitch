@@ -61,6 +61,26 @@ public class EpcRuntime {
     @ConfigProperty(name = "epc.local.address")
     java.util.Optional<String> localAddress;
 
+    /** SGW-U address advertised in S1-U/S5-U SGW F-TEIDs; required in split SGW-C role. */
+    @ConfigProperty(name = "epc.sgwu.user-address")
+    java.util.Optional<String> sgwuUserAddress;
+
+    /** PGW-U address advertised in the S5-U PGW F-TEID; required in split PGW-C role. */
+    @ConfigProperty(name = "epc.pgwu.user-address")
+    java.util.Optional<String> pgwuUserAddress;
+
+    /** PGW-U URR volume threshold in octets (TS 29.244 §8.2.24). */
+    @ConfigProperty(name = "epc.pgw.urr.volume-threshold-bytes", defaultValue = "1048576")
+    long pgwUrrVolumeThresholdBytes;
+
+    /** PGW-U URR periodic reporting interval in seconds (TS 29.244 §8.2.25). */
+    @ConfigProperty(name = "epc.pgw.urr.time-threshold-seconds", defaultValue = "60")
+    int pgwUrrTimeThresholdSeconds;
+
+    /** PFCP response timer for Sxa/Sxb establishment and modification phases. */
+    @ConfigProperty(name = "epc.pfcp.response.timeout-ms", defaultValue = "5000")
+    long pfcpResponseTimeoutMs;
+
     @ConfigProperty(name = "epc.pfcp.peer.host", defaultValue = "127.0.0.1")
     String pfcpPeerHost;
 
@@ -121,7 +141,8 @@ public class EpcRuntime {
     @ConfigProperty(name = "epc.datastore.enabled", defaultValue = "true")
     boolean datastoreEnabled;
 
-    @ConfigProperty(name = "epc.hss.secret.kek-hex", defaultValue = "000102030405060708090a0b0c0d0e0f")
+    /** W15: no default KEK in the tree — EPC_KEK_HEX is required (JdbcSecretStore refuses it). */
+    @ConfigProperty(name = "epc.hss.secret.kek-hex")
     String kekHex;
 
     @ConfigProperty(name = "epc.hss.mme.allowlist")
@@ -130,10 +151,7 @@ public class EpcRuntime {
     @ConfigProperty(name = "epc.hss.mme.allowlist.enabled", defaultValue = "false")
     boolean mmeAllowlistEnabled;
 
-    // UP dataplane (URR charging loop + QER gate) — consumed by the UP role wiring.
-    @ConfigProperty(name = "epc.up.qer.enabled", defaultValue = "false")
-    boolean upQerEnabled;
-
+    // UP dataplane (epc-upd link + URR charging loop) — consumed by the UP role wiring.
     @ConfigProperty(name = "epc.up.urr.mode", defaultValue = "poll")
     String upUrrMode;
 
@@ -142,6 +160,10 @@ public class EpcRuntime {
 
     @ConfigProperty(name = "epc.up.urr.baseline.persist-ms", defaultValue = "300000")
     long upUrrBaselinePersistMs;
+
+    /** Unix socket of the epc-upd user-plane daemon. */
+    @ConfigProperty(name = "epc.upd.sock", defaultValue = "/run/epc-upd.sock")
+    String updSock;
 
     @Inject
     @io.quarkus.agroal.DataSource("epc")
@@ -168,10 +190,15 @@ public class EpcRuntime {
                         diameterOriginRealm, diameterPeers.orElse(null)))
                 .withMmeAllowlist(MmeAllowlist.parse(mmeAllowlistEnabled, mmeAllowlist.orElse(null)))
                 .withS5c(s5cWire, s5cPgwcPeerHost, s5cPgwcPeerPort)
-                .withUp(upUrrMode, upUrrPollMs, upUrrBaselinePersistMs, upQerEnabled,
-                        new InetSocketAddress(pfcpPeerHost, pfcpPeerPort))
+                .withUp(upUrrMode, upUrrPollMs, upUrrBaselinePersistMs)
+                .withUpdSock(updSock)
                 .withPlane(PlaneAddress.resolve(localAddress.orElse(null)),
-                        new InetSocketAddress(pfcpPeerHost, pfcpPeerPort));
+                        new InetSocketAddress(pfcpPeerHost, pfcpPeerPort))
+                .withUserAddresses(
+                        sgwuUserAddress.filter(s -> !s.isBlank()).map(PlaneAddress::resolve).orElse(null),
+                        pgwuUserAddress.filter(s -> !s.isBlank()).map(PlaneAddress::resolve).orElse(null))
+                .withUrr(pgwUrrVolumeThresholdBytes, pgwUrrTimeThresholdSeconds)
+                .withPfcpTimeout(pfcpResponseTimeoutMs);
         if (datastoreEnabled && dataSource != null) {
             org.flywaydb.core.Flyway.configure()
                     .dataSource(dataSource)
@@ -196,7 +223,8 @@ public class EpcRuntime {
                 bootstrap.gtp(),
                 bootstrap.pfcp(),
                 new InetSocketAddress(gtpPeerHost, gtpPeerPort),
-                new InetSocketAddress(pfcpPeerHost, pfcpPeerPort));
+                new InetSocketAddress(pfcpPeerHost, pfcpPeerPort),
+                bootstrap::updLink);
     }
 
     void onStop(@Observes ShutdownEvent ev) {

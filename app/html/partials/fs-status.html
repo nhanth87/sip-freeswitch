@@ -2,6 +2,9 @@
   <p>
     <span class="badge {{ESL_BADGE_CLASS}}">{{ESL_LABEL}}</span>
     <span class="badge badge-line">channels={{CHANNELS}}</span>
+    <span class="badge badge-line">node={{NODE_SCOPE}}</span>
   </p>
-  <p class="hint">Full sofia dump lives on Sofia / FS Control — not the dashboard.</p>
+  <p class="hint">Raw <code class="mono">sofia status</code> from the local FreeSWITCH node. No state is
+    inferred here: a profile that does not appear is not shown as UP.</p>
+  <pre class="mono" style="white-space:pre-wrap">{{SOFIA_STATUS}}</pre>
 </div>

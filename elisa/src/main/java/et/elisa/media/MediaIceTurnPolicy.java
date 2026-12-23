@@ -38,11 +38,36 @@ public class MediaIceTurnPolicy {
     @ConfigProperty(name = "sf.media.turn.username", defaultValue = "elisa")
     String turnUsername;
 
-    @ConfigProperty(name = "sf.media.turn.credential", defaultValue = "elisaturn")
+    /**
+     * W15: no credential default in the tree. Unset/empty = UAs get no TURN relay
+     * (StartupSecrets WARNs; a known-public value is refused there).
+     */
+    @ConfigProperty(name = "sf.media.turn.credential", defaultValue = "")
     String turnCredential;
 
     @ConfigProperty(name = "sf.media.stun.uri", defaultValue = "stun:stun.l.google.com:3478")
     String stunUri;
+
+    /**
+     * S17: shared secret for short-lived TURN credentials. When blank the static
+     * credential is the secret, so the endpoint still never hands out a value that
+     * outlives a request.
+     */
+    @ConfigProperty(name = "sf.media.turn.auth-secret", defaultValue = "")
+    String turnAuthSecret;
+
+    @ConfigProperty(name = "sf.media.turn.ttl-seconds", defaultValue = "300")
+    long turnTtlSeconds;
+
+    /** Shared secret for {@link TurnCredentials}; blank when neither value is set. */
+    public String turnSharedSecret() {
+        String dedicated = et.elisa.bootstrap.StartupSecrets.clean(turnAuthSecret);
+        return dedicated.isEmpty() ? turnCredential() : dedicated;
+    }
+
+    public long turnTtl() {
+        return turnTtlSeconds <= 0 ? 300L : turnTtlSeconds;
+    }
 
     public boolean iceRequired() {
         return iceRequired;
@@ -65,7 +90,7 @@ public class MediaIceTurnPolicy {
     }
 
     public String turnCredential() {
-        return turnCredential;
+        return et.elisa.bootstrap.StartupSecrets.clean(turnCredential);
     }
 
     public String stunUri() {

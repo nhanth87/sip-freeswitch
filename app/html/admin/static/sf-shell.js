@@ -1,34 +1,33 @@
-/* ELISA admin shell — Alpine.store('sf') + HTMX key forwarding (OTA parity G11). */
+/* ELISA admin shell — Alpine.store('sf') + HTMX CSRF forwarding (S6/S7). */
 (function () {
   const THEME_KEY = 'sf-theme';
   const RAIL_KEY = 'sf-rail-collapsed';
 
-  function adminKeyFromUrl() {
+  function csrfToken() {
     try {
-      const v = new URLSearchParams(location.search).get('key');
-      return (v && v.trim()) ? v.trim() : '';
+      const m = document.querySelector('meta[name="sf-csrf"]');
+      return (m && m.content) ? m.content.trim() : '';
     } catch (_) {
       return '';
     }
   }
 
+  // S7: API keys are not read from the URL (no query-string key transport).
+  function adminKeyFromUrl() { return ''; }
+
   function authHeaders(extra) {
     const headers = extra ? Object.assign({}, extra) : {};
-    const key = adminKeyFromUrl();
-    if (key) headers['X-SF-Admin-Key'] = key;
+    const csrf = csrfToken();
+    if (csrf) headers['X-SF-CSRF'] = csrf;
     return headers;
   }
 
-  function withKeyQuery(path) {
-    const key = adminKeyFromUrl();
-    if (!key) return path;
-    return path + (path.includes('?') ? '&' : '?') + 'key=' + encodeURIComponent(key);
-  }
+  function withKeyQuery(path) { return path; }
 
   document.addEventListener('htmx:configRequest', (ev) => {
-    const key = adminKeyFromUrl();
-    if (key && ev.detail && ev.detail.headers) {
-      ev.detail.headers['X-SF-Admin-Key'] = key;
+    const csrf = csrfToken();
+    if (csrf && ev.detail && ev.detail.headers) {
+      ev.detail.headers['X-SF-CSRF'] = csrf;
     }
   });
 
@@ -69,30 +68,34 @@
 
   async function postJson(path, bodyText) {
     const url = withKeyQuery(path);
-    const r = await fetch(url, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: bodyText == null ? '' : bodyText
-    });
-    let data = null;
-    const text = await r.text();
-    try { data = JSON.parse(text); } catch (_) { data = { ok: r.ok, message: text }; }
-    return { status: r.status, ok: r.ok && !(data && data.ok === false), data: data, raw: text };
+    try {
+      const r = await fetch(url, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: bodyText == null ? '' : bodyText
+      });
+      let data = null;
+      const text = await r.text();
+      try { data = JSON.parse(text); } catch (_) { data = { ok: r.ok, message: text }; }
+      return { status: r.status, ok: r.ok && !(data && data.ok === false), data: data, raw: text };
+    } catch (e) {
+      const msg = (e && e.message) ? e.message : 'network error';
+      return { status: 0, ok: false, data: { ok: false, message: msg }, raw: msg };
+    }
   }
 
   function copyText(text, okMessage) {
     if (!text) return;
     const done = () => toast(okMessage || 'Copied', 'ok');
+    const fail = () => toast('Copy failed', 'error');
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(done).catch(() => {
-        fallbackCopy(text);
-        done();
+        if (fallbackCopy(text)) done(); else fail();
       });
       return;
     }
-    fallbackCopy(text);
-    done();
+    if (fallbackCopy(text)) done(); else fail();
   }
 
   function fallbackCopy(text) {
@@ -103,8 +106,10 @@
     ta.style.left = '-9999px';
     document.body.appendChild(ta);
     ta.select();
-    try { document.execCommand('copy'); } catch (_) { /* ignore */ }
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
     ta.remove();
+    return ok;
   }
 
   function railCollapsed() {

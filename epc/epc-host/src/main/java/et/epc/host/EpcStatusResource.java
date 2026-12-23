@@ -9,6 +9,17 @@ import jakarta.ws.rs.core.MediaType;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
+/**
+ * The one unauthenticated EPC path: it reveals only up/down state.
+ *
+ * <p>No node id, cluster, roles, peer hosts or configuration values are
+ * exposed here - those live behind the admin key on {@code /epc/config}.
+ * {@code live} is peer evidence only (CEA / GTP Echo / PFCP Association);
+ * a listening socket is not UP. {@code ready} is false while a required
+ * Diameter peer has not completed CER/CEA (docs/agents/p1-cold-start.md):
+ * {@code status} stays {@code UP} (the node serves) but a caller that needs
+ * the peer must read {@code ready}, not the HTTP code.</p>
+ */
 @Path("/epc")
 public class EpcStatusResource {
 
@@ -20,36 +31,24 @@ public class EpcStatusResource {
     @Produces(MediaType.APPLICATION_JSON)
     public Map<String, Object> status() {
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("nodeId", runtime.bootstrap().cluster().nodeId());
-        out.put("cluster", runtime.bootstrap().cluster().clusterName());
-        out.put("mode", runtime.bootstrap().cluster().mode().name());
-        out.put("wired", runtime.bootstrap().wired());
-        Map<String, Object> s5c = new LinkedHashMap<>();
-        s5c.put("wire", runtime.s5cWire);
-        s5c.put("pgwcPeerHost", runtime.s5cPgwcPeerHost == null ? "" : runtime.s5cPgwcPeerHost);
-        s5c.put("pgwcPeerPort", runtime.s5cPgwcPeerPort);
-        out.put("s5c", s5c);
-        out.put("roles", Map.of(
-                "hss", runtime.bootstrap().roles().hss(),
-                "sgwc", runtime.bootstrap().roles().sgwc(),
-                "pgwc", runtime.bootstrap().roles().pgwc(),
-                "pcrf", runtime.bootstrap().roles().pcrf(),
-                "pcef", runtime.bootstrap().roles().pcef(),
-                "up", runtime.bootstrap().roles().up()));
+        out.put("status", "UP");
         Map<String, Object> links = new LinkedHashMap<>();
-        for (Map.Entry<String, PeerLink> e : runtime.board().snapshot().entrySet()) {
-            Map<String, Object> link = new LinkedHashMap<>();
-            link.put("localListen", e.getValue().localListen());
-            link.put("live", e.getValue().live());
-            link.put("evidence", e.getValue().evidence() == null ? "" : e.getValue().evidence());
-            links.put(e.getKey(), link);
+        LinkStatusBoard board = runtime == null ? null : runtime.board();
+        if (board != null) {
+            for (Map.Entry<String, PeerLink> e : board.snapshot().entrySet()) {
+                Map<String, Object> link = new LinkedHashMap<>();
+                link.put("live", e.getValue().live());
+                links.put(e.getKey(), link);
+            }
         }
         out.put("links", links);
-        out.put("note", "live is peer evidence only; health/LISTEN is not UP");
-        // Additive observability — Docker HEALTHCHECK + existing keys untouched.
-        out.put("config", "/epc/config");
-        out.put("dashboard", "/epc/");
-        out.put("datastore", "epc-datastore"); // Postgres HSS datastore (DATASTORE wiring at boot)
+        ReadinessGate gate = runtime == null || runtime.bootstrap() == null
+                ? null : runtime.bootstrap().readiness();
+        String waiting = gate == null ? null : gate.waitingOn();
+        out.put("ready", waiting == null);
+        if (waiting != null) {
+            out.put("waiting", waiting);
+        }
         return out;
     }
 }

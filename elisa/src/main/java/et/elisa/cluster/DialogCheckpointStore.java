@@ -2,6 +2,8 @@ package et.elisa.cluster;
 
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
+import et.elisa.bootstrap.StartupOrder;
+import io.quarkus.runtime.Startup;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import java.util.Optional;
@@ -18,6 +20,7 @@ import org.apache.logging.log4j.Logger;
  * holds recoverable metadata for cluster failover / CMP restore.
  * Set {@code sf.cluster.infinispan.mode=DIST_SYNC} for multi-node.
  */
+@Startup(StartupOrder.BEFORE_BOOTSTRAP)
 @ApplicationScoped
 public class DialogCheckpointStore {
 
@@ -56,7 +59,7 @@ public class DialogCheckpointStore {
             return;
         }
         cache = cluster.cache(ElisaInfinispanManager.CACHE_DIALOGS);
-        LOG.info("DialogCheckpointStore ready cache=%s mode=%s",
+        LOG.info("DialogCheckpointStore ready cache={} mode={}",
                 ElisaInfinispanManager.CACHE_DIALOGS, cluster.modeLabel());
     }
 

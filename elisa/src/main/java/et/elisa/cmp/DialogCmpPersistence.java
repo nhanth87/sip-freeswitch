@@ -174,7 +174,7 @@ public class DialogCmpPersistence {
                 durable.persist(cp);
             }
         }
-        LOG.debug("cmp save callId=%s state=%s fs=%s haEmpty=%s",
+        LOG.debug("cmp save callId={} state={} fs={} haEmpty={}",
                 enriched.sipCallId(), enriched.dialogState(), enriched.fsUuid(),
                 enriched.effectiveSipHa().isEmpty());
     }
@@ -230,7 +230,7 @@ public class DialogCmpPersistence {
             InviteCmpSnapshot withHa = snap.withSipHa(ha);
             return peer != null && !peer.equals(snap.peer()) ? withHa.withPeer(peer) : withHa;
         } catch (RuntimeException ex) {
-            LOG.debug("sip HA enrich failed callId=%s", snap.sipCallId(), ex);
+            LOG.debug("sip HA enrich failed callId={}", snap.sipCallId(), ex);
             return snap;
         }
     }

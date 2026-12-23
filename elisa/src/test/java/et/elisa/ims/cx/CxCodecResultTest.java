@@ -1,5 +1,6 @@
 package et.elisa.ims.cx;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -24,6 +25,44 @@ class CxCodecResultTest {
         assertTrue(CxCodec.liaSuccess(Map.of(CxCodec.RESULT_CODE, "2003")));
         assertFalse(CxCodec.liaSuccess(Map.of(CxCodec.RESULT_CODE, "2002")));
         assertFalse(CxCodec.liaSuccess(Map.of(CxCodec.RESULT_CODE, "5001")));
+    }
+
+    @Test
+    void scscfNameComparisonFollowsRfc3261UriRules() {
+        assertTrue(CxCodec.sameSipUri("sip:a.ims.lab", "SIP:A.IMS.LAB"));
+        assertTrue(CxCodec.sameSipUri("sip:a.ims.lab", "sip:a.ims.lab:5060"));
+        assertTrue(CxCodec.sameSipUri("sip:a.ims.lab:5060;transport=UDP",
+                "sip:a.ims.lab:5060;transport=udp"));
+        assertTrue(CxCodec.sameSipUri("sips:a.ims.lab", "sips:a.ims.lab:5061"));
+        assertFalse(CxCodec.sameSipUri("sip:a.ims.lab", "sip:b.ims.lab"));
+        assertFalse(CxCodec.sameSipUri("sip:a.ims.lab:5070", "sip:a.ims.lab"));
+        assertFalse(CxCodec.sameSipUri("sips:a.ims.lab", "sip:a.ims.lab"));
+        assertFalse(CxCodec.sameSipUri("sip:Alice@a.ims.lab", "sip:alice@a.ims.lab"),
+                "userinfo is case-sensitive in RFC 3261 §19.1.4");
+    }
+
+    @Test
+    void identityNormalizationKeepsTheUserPartComparable() {
+        assertEquals("alice@ims.lab", CxCodec.normalizeIdentity(" SIP:Alice@IMS.LAB "));
+        assertEquals("alice", CxCodec.identityUserPart(CxCodec.normalizeIdentity("sip:alice@ims.lab")));
+        assertEquals(null, CxCodec.normalizeIdentity("  "));
+    }
+
+    /** TS 29.229 §6.2/§6.4.2 lines 1167-1170, 2300-2301; RFC 6733 §7.1 lines 5239-5242. */
+    @Test
+    void resultCodeClassificationKeepsCxAndBaseCodesDistinct() {
+        assertTrue(CxCodec.experimental(CxCodec.UAR, 2001));
+        assertTrue(CxCodec.experimental(CxCodec.UAR, 2003));
+        assertTrue(CxCodec.experimental(CxCodec.SAR, 2004));
+        assertFalse(CxCodec.experimental(CxCodec.UAR, 2005), "TS 29.229 §6.2.1.5 is Void");
+        assertTrue(CxCodec.experimental(CxCodec.MAR, 5002));
+        assertTrue(CxCodec.experimental(CxCodec.PPR, 5009));
+        assertTrue(CxCodec.experimental(CxCodec.PPR, 5011));
+        // 5012 is defined in TS 29.229 §6.2.2.12, so §6.2 requires Experimental-Result.
+        assertTrue(CxCodec.experimental(CxCodec.MAR, 5012),
+                "TS 29.229 §6.2.2.12 is Cx-defined => Experimental-Result per §6.2");
+        // 5010 is Void in TS 29.229 §6.2.2.10; RFC 6733 §7.1 defines it as a base result.
+        assertFalse(CxCodec.experimental(CxCodec.MAR, 5010));
     }
 
     @Test

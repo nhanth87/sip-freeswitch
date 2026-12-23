@@ -7,6 +7,9 @@ import com.microjainslee.ra.diameter.events.DiameterAnswerEvent;
 import et.epc.api.Imsi;
 import et.epc.api.QosProfile;
 import et.epc.api.diameter.GxAvp;
+import et.epc.pcef.GxPolicy;
+import et.epc.pcef.GxSessionId;
+import et.epc.pcef.GxUpdate;
 import et.epc.pcef.PccRule;
 import et.epc.pcef.PcrfClient;
 import et.epc.pcef.PolicyDecision;
@@ -32,10 +35,9 @@ import org.apache.logging.log4j.Logger;
  * <p><b>Peer truth:</b> a CCR is only emitted in {@code wire} mode
  * ({@link GxWireConfig#wire()}) <i>and</i> when the supplied
  * {@code isPeerReady} supplier is true (CER/CEA accepted) — never on "socket
- * bound". On {@code !live}, timeout, transport failure or a non-2001 CCA the
- * client falls back to the static decision (fail-open policy path; prepaid
- * fail-closed stays on {@code PcefService.open} — the Gy gate — matching
- * {@code PcefService} semantics). {@link #beginGxSession} never throws.</p>
+ * bound". Without an answer the S5-C procedure rejects the session, unless
+ * {@link GxWireConfig#localPolicyOnNoAnswer()} is set. {@link #beginGxSession}
+ * never throws.</p>
  *
  * <p><b>Flat AVP contract</b> mirrors {@code et.epc.pcrf.GxHandler}
  * (documented there): request keys IMSI=444, APN=30, UE-IP=8, charging-id=2,
@@ -51,7 +53,7 @@ import org.apache.logging.log4j.Logger;
  * {@link DiameterAnswerEvent} and silence a {@code DiameterTimeoutEvent} (the RA's Tx timer,
  * {@link GxWireConfig#ccrTimeoutMs()}), both handled by the PGW-C procedure.</p>
  */
-public final class WirePcrfClient implements PcrfClient {
+public final class WirePcrfClient implements PcrfClient, PgwControl.GxPort {
 
     /** Gx Diameter application id (TS 29.212). */
     public static final long GX_APP_ID = 16_777_238L;
@@ -64,6 +66,7 @@ public final class WirePcrfClient implements PcrfClient {
     // Flat AVP codes — request side (CCR).
     static final int CHARGING_ID = 2;
     static final int FRAMED_IP_ADDRESS = 8;
+    static final int FRAMED_IPV6_PREFIX = GxAvp.FRAMED_IPV6_PREFIX;
     static final int CALLED_STATION_ID = 30;
     static final int RESULT_CODE = 268;
     static final int AUTH_SESSION_STATE = 277;      // NO_STATE_MAINTAINED = 1
@@ -71,10 +74,25 @@ public final class WirePcrfClient implements PcrfClient {
     static final int CC_REQUEST_TYPE = 416;
     static final int SUBSCRIPTION_ID_DATA = 444;
     static final int SUBSCRIPTION_ID_TYPE = 450;    // END-USER-IMSI = 1
+    /**
+     * 3GPP-User-Location-Info (22) and 3GPP-MS-TimeZone (23): their AVP codes are listed in
+     * TS 32.299 Table 7.2.1 with the definition referred to TS 29.061 (not in .agent/specs).
+     * TS 29.212 §4.5.6 :2640 requires both in the CCR-U when the PCRF subscribed.
+     */
+    static final int USER_LOCATION_INFO = 22;
+    static final int MS_TIMEZONE = 23;
     // Flat AVP codes — answer side (CCA), plus structured group codes.
     static final int CHARGING_RULE_INSTALL = 1001;
+    static final int CHARGING_RULE_REMOVE = 1002;
     static final int CHARGING_RULE_DEFINITION = 1003;
     static final int CHARGING_RULE_NAME = 1005;
+    static final int EVENT_TRIGGER = 1006;
+    static final int CHARGING_RULE_REPORT = 1018;
+    static final int PCC_RULE_STATUS = 1019;
+    static final int RULE_FAILURE_CODE = 1031;
+    static final int SESSION_RELEASE_CAUSE = 1045;
+    /** TS 29.212 §5.3.106: RAN/NAS release cause (value = TS 29.274 §8.103 from Octet 5). */
+    static final int RAN_NAS_RELEASE_CAUSE = 2819;
     static final int DEFAULT_EPS_BEARER_QOS = GxAvp.DEFAULT_EPS_BEARER_QOS;
     static final int QOS_INFORMATION = 1016;
     static final int QOS_CLASS_IDENTIFIER = 1028;
@@ -91,6 +109,14 @@ public final class WirePcrfClient implements PcrfClient {
     static final int FLOW_INFORMATION = 1058;
     static final int FLOW_DESCRIPTION = 507;
     static final int FLOW_STATUS = 511;
+    /** TS 29.212 §5.3.19 PCC-Rule-Status INACTIVE and §5.3.38 Rule-Failure-Code RESOURCE_ALLOCATION_FAILURE. */
+    static final long PCC_RULE_STATUS_INACTIVE = 1L;
+    static final long RULE_FAILURE_RESOURCE_ALLOCATION = 10L;
+    /** TS 29.212 §5.3.22: Access-Network-Charging-Identifier-Gx {503, *1005, ...}. */
+    static final int ACCESS_NETWORK_CHARGING_IDENTIFIER_GX =
+            GxAvp.ACCESS_NETWORK_CHARGING_IDENTIFIER_GX;
+    static final int ACCESS_NETWORK_CHARGING_IDENTIFIER_VALUE =
+            GxAvp.ACCESS_NETWORK_CHARGING_IDENTIFIER_VALUE;
 
     static final long RESULT_SUCCESS = 2001L;
 
@@ -132,6 +158,15 @@ public final class WirePcrfClient implements PcrfClient {
         return staticByApn(apn);
     }
 
+    /** Operator choice for a PCRF that is down or silent: accept with the local policy instead of rejecting. */
+    public boolean localPolicyOnNoAnswer() {
+        return config.localPolicyOnNoAnswer();
+    }
+
+    public boolean wire() {
+        return config.wire();
+    }
+
     /** True when a CCR can go out now: wire mode and the PCRF peer CEA-ready. */
     public boolean canSend() {
         return config.wire() && peerReady.getAsBoolean();
@@ -142,7 +177,7 @@ public final class WirePcrfClient implements PcrfClient {
      * not stored, so whichever cluster node handles the Delete Session can send the CCR-T.
      */
     public String sessionIdFor(long chargingId) {
-        return originHost + ";gx;" + Long.toHexString(chargingId);
+        return GxSessionId.of(originHost, chargingId);
     }
 
     /**
@@ -154,6 +189,17 @@ public final class WirePcrfClient implements PcrfClient {
      */
     public Optional<String> sendCcr(Imsi imsi, String apn, String ueIpv4, long chargingId,
                                     int requestType, long requestNumber) {
+        return sendCcr(imsi, apn, ueIpv4, null, chargingId, requestType, requestNumber);
+    }
+
+    /**
+     * Dual-stack CCR: both the IPv4 address and the IPv6 address (as a /128
+     * Framed-IPv6-Prefix, RFC 3162 §2.3) go out when the UE has both
+     * (TS 29.212 §5.6.2: "the UE Ipv4 address within the Framed-IP-Address and/or the UE
+     * Ipv6 prefix within the Framed-Ipv6-Prefix AVP").
+     */
+    public Optional<String> sendCcr(Imsi imsi, String apn, String ueIpv4, String ueIpv6,
+                                    long chargingId, int requestType, long requestNumber) {
         if (!canSend()) {
             LOG.debug("Gx CCR skipped imsi={} apn={}: wire={} peer-ready={}", imsi, apn, config.wire(),
                     peerReady.getAsBoolean());
@@ -163,7 +209,7 @@ public final class WirePcrfClient implements PcrfClient {
         try {
             sender.sendCommand(new SendDiameterRequest(sid, GX_APP_ID, CCR_CMD,
                     config.peerHost(), config.destRealm(), Map.of(),
-                    ccr(imsi, apn, ueIpv4, chargingId, requestType, requestNumber)));
+                    ccr(imsi, apn, ueIpv4, ueIpv6, chargingId, requestType, requestNumber)));
             return Optional.of(sid);
         } catch (RuntimeException e) {
             LOG.warn("Gx CCR send failed sid={}: {}", sid, e.toString());
@@ -172,13 +218,102 @@ public final class WirePcrfClient implements PcrfClient {
     }
 
     /**
+     * PCEF-initiated IP-CAN Session Modification (TS 29.212 §4.5.6, §5.6.2): send the CCR-U of one
+     * {@link GxUpdate} without waiting. The CCA-U comes back as a {@link DiameterAnswerEvent} (or
+     * the RA's Tx timer raises a timeout event) on the same Session-Id.
+     *
+     * @return the Gx Session-Id, or empty when the CCR could not be sent (not wire / peer down)
+     */
+    public Optional<String> sendCcrUpdate(GxUpdate update) {        Objects.requireNonNull(update);
+        if (!canSend()) {
+            LOG.debug("Gx CCR-U skipped imsi={} charging={}: wire={} peer-ready={}",
+                    update.imsi().digits(), update.chargingId(), config.wire(), peerReady.getAsBoolean());
+            return Optional.empty();
+        }
+        String sid = sessionIdFor(update.chargingId());
+        try {
+            sender.sendCommand(new SendDiameterRequest(sid, GX_APP_ID, CCR_CMD,
+                    config.peerHost(), config.destRealm(), Map.of(), ccrUpdate(update)));
+            return Optional.of(sid);
+        } catch (RuntimeException e) {
+            LOG.warn("Gx CCR-U send failed sid={}: {}", sid, e.toString());
+            return Optional.empty();
+        }
+    }
+
+    /** CCR-T of a PDN connection that is gone (TS 29.212 §4.5.7), fire-and-forget like the INITIAL path. */
+    @Override
+    public Optional<String> sendCcrTermination(Imsi imsi, String apn, long chargingId,
+                                               long requestNumber) {
+        return sendCcr(imsi, apn, null, chargingId, GxAvp.REQUEST_TERMINATION, requestNumber);
+    }
+
+    /**
+     * Typed CCR-U body (TS 29.212 §5.6.2): Auth-Application-Id, CC-Request-Type UPDATE_REQUEST,
+     * CC-Request-Number, Subscription-Id {END-USER_IMSI}, the subscribed access-network information
+     * (3GPP-User-Location-Info / 3GPP-MS-TimeZone, §4.5.6 :2640), the Charging-Rule-Report of the
+     * terminated bearer(s) (§5.3.18: PCC-Rule-Status INACTIVE, Rule-Failure-Code
+     * RESOURCE_ALLOCATION_FAILURE, RAN-NAS-Release-Cause) and the reported Event-Triggers.
+     */
+    static List<DiameterAvp> ccrUpdate(GxUpdate u) {
+        List<DiameterAvp> out = new ArrayList<>();
+        out.add(DiameterAvp.u32(GxAvp.AUTH_APPLICATION_ID, GX_APP_ID));
+        out.add(DiameterAvp.enum32(GxAvp.CC_REQUEST_TYPE, GxAvp.REQUEST_UPDATE));
+        out.add(DiameterAvp.u32(GxAvp.CC_REQUEST_NUMBER, u.requestNumber()));
+        out.add(DiameterAvp.grouped(GxAvp.SUBSCRIPTION_ID, 0L, true, List.of(
+                DiameterAvp.enum32(GxAvp.SUBSCRIPTION_ID_TYPE, GxAvp.SUBSCRIPTION_END_USER_IMSI),
+                DiameterAvp.utf8(GxAvp.SUBSCRIPTION_ID_DATA, u.imsi().digits()))));
+        // The APN identifies the IP-CAN session for the PCRF's decision on the update.
+        out.add(DiameterAvp.utf8(GxAvp.CALLED_STATION_ID, u.apn()));
+        byte[] uli = u.userLocationInfo();
+        if (uli != null) {
+            out.add(DiameterAvp.octets(USER_LOCATION_INFO, GxAvp.VENDOR_3GPP, uli, false));
+        }
+        byte[] tz = u.ueTimeZone();
+        if (tz != null) {
+            out.add(DiameterAvp.octets(MS_TIMEZONE, GxAvp.VENDOR_3GPP, tz, false));
+        }
+        out.add(chargingRuleReport(u));
+        for (long trigger : u.reportedEventTriggers()) {
+            out.add(DiameterAvp.enum32(EVENT_TRIGGER, GxAvp.VENDOR_3GPP, trigger, true));
+        }
+        return List.copyOf(out);
+    }
+
+    /**
+     * Charging-Rule-Report (TS 29.212 §5.3.18) of a terminated bearer: the affected PCC rule names
+     * (when known), PCC-Rule-Status INACTIVE (§5.3.19), Rule-Failure-Code RESOURCE_ALLOCATION_FAILURE
+     * (§5.3.38: "the bearer was released") and the RAN/NAS release cause(s) (§5.3.106).
+     */
+    static DiameterAvp chargingRuleReport(GxUpdate u) {
+        List<DiameterAvp> report = new ArrayList<>();
+        for (String name : u.affectedRuleNames()) {
+            report.add(DiameterAvp.utf8(CHARGING_RULE_NAME, GxAvp.VENDOR_3GPP, name, true));
+        }
+        report.add(DiameterAvp.enum32(PCC_RULE_STATUS, GxAvp.VENDOR_3GPP,
+                PCC_RULE_STATUS_INACTIVE, true));
+        report.add(DiameterAvp.enum32(RULE_FAILURE_CODE, GxAvp.VENDOR_3GPP,
+                RULE_FAILURE_RESOURCE_ALLOCATION, true));
+        for (byte[] cause : u.ranNasReleaseCauses()) {
+            report.add(DiameterAvp.octets(RAN_NAS_RELEASE_CAUSE, GxAvp.VENDOR_3GPP, cause, false));
+        }
+        return DiameterAvp.grouped(CHARGING_RULE_REPORT, GxAvp.VENDOR_3GPP, true, report);
+    }
+
+
+    /**
      * Typed CCR body (TS 29.212 §5.6.2; Session-Id / Origin / Destination come from the RA):
      * Auth-Application-Id, CC-Request-Type, CC-Request-Number, Subscription-Id {END_USER_IMSI},
-     * Framed-IP-Address (4 octets), IP-CAN-Type 3GPP-EPS, RAT-Type EUTRAN, Called-Station-Id,
-     * 3GPP-Charging-Id.
+     * Framed-IP-Address (4 octets) and/or Framed-IPv6-Prefix (/128, RFC 3162 §2.3), IP-CAN-Type
+     * 3GPP-EPS, RAT-Type EUTRAN, Called-Station-Id, 3GPP-Charging-Id.
      */
     static List<DiameterAvp> ccr(Imsi imsi, String apn, String ueIpv4, long chargingId,
                                  int requestType, long requestNumber) {
+        return ccr(imsi, apn, ueIpv4, null, chargingId, requestType, requestNumber);
+    }
+
+    static List<DiameterAvp> ccr(Imsi imsi, String apn, String ueIpv4, String ueIpv6,
+                                 long chargingId, int requestType, long requestNumber) {
         List<DiameterAvp> out = new ArrayList<>();
         out.add(DiameterAvp.u32(GxAvp.AUTH_APPLICATION_ID, GX_APP_ID));
         out.add(DiameterAvp.enum32(GxAvp.CC_REQUEST_TYPE, requestType));
@@ -186,13 +321,25 @@ public final class WirePcrfClient implements PcrfClient {
         out.add(DiameterAvp.grouped(GxAvp.SUBSCRIPTION_ID, 0L, true, List.of(
                 DiameterAvp.enum32(GxAvp.SUBSCRIPTION_ID_TYPE, GxAvp.SUBSCRIPTION_END_USER_IMSI),
                 DiameterAvp.utf8(GxAvp.SUBSCRIPTION_ID_DATA, imsi.digits()))));
+        // TS 29.212 §5.3.22: the PCEF reports the access network charging identifier it
+        // assigned, in its own AVP 1022 {503} - never by re-labelling 3GPP-Charging-Id.
+        if (chargingId > 0) {
+            out.add(accessNetworkChargingIdentifier(chargingId));
+        }
         if (requestType == GxAvp.REQUEST_INITIAL) {
             byte[] ip = ipv4(ueIpv4);
             if (ip != null) {
                 out.add(DiameterAvp.octets(GxAvp.FRAMED_IP_ADDRESS, 0L, ip, true));
             }
+            // A single argument may already be the IPv6 address; a dual-stack UE
+            // supplies ueIpv4 and ueIpv6 separately.
+            byte[] ipv6 = ipv6Prefix(ueIpv6 != null ? ueIpv6 : (ip == null ? ueIpv4 : null));
+            if (ipv6 != null) {
+                out.add(DiameterAvp.octets(FRAMED_IPV6_PREFIX, 0L, ipv6, true));
+            }
             out.add(DiameterAvp.enum32(GxAvp.IP_CAN_TYPE, GxAvp.VENDOR_3GPP, GxAvp.IP_CAN_3GPP_EPS, true));
-            out.add(DiameterAvp.enum32(GxAvp.RAT_TYPE, GxAvp.VENDOR_3GPP, GxAvp.RAT_EUTRAN, true));
+            // TS 29.212 Table 5.3.0.1: RAT-Type is V-only (M must not be set).
+            out.add(DiameterAvp.enum32(GxAvp.RAT_TYPE, GxAvp.VENDOR_3GPP, GxAvp.RAT_EUTRAN, false));
             out.add(DiameterAvp.utf8(GxAvp.CALLED_STATION_ID, apn));
             if (chargingId > 0) {
                 out.add(DiameterAvp.octets(GxAvp.CHARGING_ID_3GPP, GxAvp.VENDOR_3GPP,
@@ -200,6 +347,20 @@ public final class WirePcrfClient implements PcrfClient {
             }
         }
         return List.copyOf(out);
+    }
+
+    /**
+     * TS 29.212 §5.3.22: Access-Network-Charging-Identifier-Gx (1022, Grouped, vendor 10415,
+     * M-bit) carrying the PCEF-assigned identifier in
+     * Access-Network-Charging-Identifier-Value (503, OctetString). The value octets are the
+     * four network-order octets of the charging identifier; no Charging-Rule-Name is added,
+     * so the identifier applies to the whole IP-CAN session (NOTE 1 of §5.3.22).
+     */
+    static DiameterAvp accessNetworkChargingIdentifier(long chargingId) {
+        return DiameterAvp.grouped(ACCESS_NETWORK_CHARGING_IDENTIFIER_GX, GxAvp.VENDOR_3GPP, true,
+                List.of(DiameterAvp.octets(ACCESS_NETWORK_CHARGING_IDENTIFIER_VALUE,
+                        GxAvp.VENDOR_3GPP,
+                        java.nio.ByteBuffer.allocate(4).putInt((int) chargingId).array(), true)));
     }
 
     private static byte[] ipv4(String dotted) {
@@ -214,12 +375,131 @@ public final class WirePcrfClient implements PcrfClient {
         }
     }
 
+    /** RFC 3162 §2.3 value: Reserved=0, Prefix-Length=128, then 16 network-order octets. */
+    private static byte[] ipv6Prefix(String literal) {
+        if (literal == null || !literal.matches("[0-9A-Fa-f:]+") || !literal.contains(":")) {
+            return null;
+        }
+        try {
+            byte[] address = java.net.InetAddress.getByName(literal).getAddress();
+            if (address.length != 16) {
+                return null;
+            }
+            byte[] value = new byte[18];
+            value[0] = 0;
+            value[1] = (byte) 128;
+            System.arraycopy(address, 0, value, 2, address.length);
+            return value;
+        } catch (java.net.UnknownHostException e) {
+            return null;
+        }
+    }
+
     /**
      * Policy from a CCA: the PCRF decision, {@code null} when the PCRF refused the session
      * (Result-Code ≠ 2001 — the PDN connection is rejected, TS 29.212 §4.5.1).
      */
     public PolicyDecision decision(String apn, DiameterAnswerEvent cca) {
         return toDecision(apn, cca);
+    }
+
+    /**
+     * Gx CCA/RAR → {@link GxPolicy}: the Result-Code, CC-Request-Type/-Number (§5.6.2), the complete
+     * Event-Trigger subscription list (§4.5.3), the rules to install/remove (§5.3.2, §5.3.3), the
+     * default bearer QoS (§5.3.48) and a Session-Release-Cause (§5.3.29).
+     */
+    public GxPolicy policy(String apn, DiameterAnswerEvent cca) {
+        return toPolicy(apn, cca);
+    }
+
+    static GxPolicy toPolicy(String apn, DiameterAnswerEvent cca) {
+        if (cca == null) {
+            return null;
+        }
+        Map<Integer, String> flat = cca.avps() == null ? Map.of() : cca.avps();
+        long rc = cca.resultCode();
+        String flatRc = flat.get(RESULT_CODE);
+        if (flatRc != null && !flatRc.isBlank()) {
+            rc = parseLong(flatRc, rc);
+        }
+        List<DiameterAvp> typed = cca.avpsStructured() == null ? List.of() : cca.avpsStructured();
+        long requestType = u32(find(typed, CC_REQUEST_TYPE), parseLong(flat.get(CC_REQUEST_TYPE), 0L));
+        long requestNumber = u32(find(typed, CC_REQUEST_NUMBER), parseLong(flat.get(CC_REQUEST_NUMBER), 0L));
+        QosProfile qos = typedDefaultBearerQos(typed);
+        if (qos == null && flat.containsKey(DEFAULT_EPS_BEARER_QOS)) {
+            qos = parseDefaultBearerQos(flat.get(DEFAULT_EPS_BEARER_QOS));
+        }
+        DiameterAvp release = find(typed, SESSION_RELEASE_CAUSE);
+        Integer releaseCause = release != null ? Integer.valueOf((int) release.asUnsigned32())
+                : parseNullableInt(flat.get(SESSION_RELEASE_CAUSE));
+        return new GxPolicy(rc, requestType, requestNumber, eventTriggers(flat, typed),
+                installRuleNames(flat, typed), removeRuleNames(flat, typed), qos, releaseCause);
+    }
+
+    /** Every Event-Trigger(1006) of the answer: flat values (comma-separated) and typed repeats. */
+    static List<Long> eventTriggers(Map<Integer, String> flat, List<DiameterAvp> typed) {
+        List<Long> out = new ArrayList<>();
+        String flatValue = flat.get(EVENT_TRIGGER);
+        if (flatValue != null && !flatValue.isBlank()) {
+            for (String part : flatValue.split("[|,]")) {
+                if (!part.isBlank()) {
+                    out.add(parseLong(part, -1L));
+                }
+            }
+        }
+        List<DiameterAvp> found = new ArrayList<>();
+        collect(typed, EVENT_TRIGGER, found);
+        for (DiameterAvp a : found) {
+            out.add(a.asUnsigned32());
+        }
+        return out.stream().filter(v -> v >= 0).distinct().toList();
+    }
+
+    /** Rule names to install: the flat rule encoding or structured Charging-Rule-Definition/-Name. */
+    static List<String> installRuleNames(Map<Integer, String> flat, List<DiameterAvp> typed) {
+        List<String> out = new ArrayList<>();
+        String encoded = flat.get(CHARGING_RULE_INSTALL);
+        if (encoded != null && !encoded.isBlank()) {
+            out.addAll(parseRules(encoded).stream().map(PccRule::name).toList());
+        }
+        List<DiameterAvp> installs = new ArrayList<>();
+        collect(typed, CHARGING_RULE_INSTALL, installs);
+        for (DiameterAvp install : installs) {
+            for (DiameterAvp child : children(install)) {
+                if (child.code() == CHARGING_RULE_DEFINITION) {
+                    DiameterAvp name = find(children(child), CHARGING_RULE_NAME);
+                    if (name != null && name.asUtf8() != null) {
+                        out.add(name.asUtf8());
+                    }
+                } else if (child.code() == CHARGING_RULE_NAME && child.asUtf8() != null) {
+                    out.add(child.asUtf8());
+                }
+            }
+        }
+        return out.stream().filter(s -> s != null && !s.isBlank()).distinct().toList();
+    }
+
+    /** Rule names to remove: Charging-Rule-Remove(1002) names (structured or flat token list). */
+    static List<String> removeRuleNames(Map<Integer, String> flat, List<DiameterAvp> typed) {
+        List<String> out = new ArrayList<>();
+        String encoded = flat.get(CHARGING_RULE_REMOVE);
+        if (encoded != null && !encoded.isBlank()) {
+            for (String part : encoded.split("[|,]")) {
+                if (!part.isBlank()) {
+                    out.add(part.trim());
+                }
+            }
+        }
+        List<DiameterAvp> removes = new ArrayList<>();
+        collect(typed, CHARGING_RULE_REMOVE, removes);
+        for (DiameterAvp remove : removes) {
+            for (DiameterAvp child : children(remove)) {
+                if (child.code() == CHARGING_RULE_NAME && child.asUtf8() != null) {
+                    out.add(child.asUtf8());
+                }
+            }
+        }
+        return out.stream().distinct().toList();
     }
 
     /** Is this answer a Gx CCA (app 16777238, command 272)? */
@@ -458,6 +738,34 @@ public final class WirePcrfClient implements PcrfClient {
             }
         }
         return null;
+    }
+
+    /** Every AVP of {@code code}, depth-first, for repeated AVPs (Event-Trigger, rule groups). */
+    private static void collect(List<DiameterAvp> avps, int code, List<DiameterAvp> out) {
+        if (avps == null) {
+            return;
+        }
+        for (DiameterAvp avp : avps) {
+            if (avp == null) {
+                continue;
+            }
+            if (avp.code() == code) {
+                out.add(avp);
+            } else {
+                collect(avp.children(), code, out);
+            }
+        }
+    }
+
+    private static long parseLong(String s, long def) {
+        if (s == null || s.isBlank()) {
+            return def;
+        }
+        try {
+            return Long.parseLong(s.trim());
+        } catch (NumberFormatException e) {
+            return def;
+        }
     }
 
     private static List<DiameterAvp> children(DiameterAvp avp) {

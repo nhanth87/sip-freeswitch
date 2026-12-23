@@ -10,10 +10,17 @@ import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 /** Test/lab only. Production HSS uses {@link JdbcHssRepository}. */
-public final class HeapHssRepository implements HssRepository {
+public final class HeapHssRepository implements HssRepository, HlrRepository {
     private final ConcurrentHashMap<String, SubscriberRecord> rows = new ConcurrentHashMap<>();
     /** Relational APN profile overlay — heap mirror of {@code epc_apn_profile}. */
     private final ConcurrentHashMap<String, ConcurrentHashMap<String, ApnProfileRow>> apnProfiles =
+            new ConcurrentHashMap<>();
+    /** HLR serving nodes per domain — heap mirror of the V12 location columns. */
+    private final ConcurrentHashMap<String, Location> hlrLocations = new ConcurrentHashMap<>();
+    /** HLR subscription flags (bearer/teleservice lists, roaming permission). */
+    private final ConcurrentHashMap<String, Subscription> hlrSubscriptions = new ConcurrentHashMap<>();
+    /** MAP encodings per APN (mirror of map_pdp_type_hex / map_qos_subscribed_hex). */
+    private final ConcurrentHashMap<String, ConcurrentHashMap<String, String[]>> apnMapEncodings =
             new ConcurrentHashMap<>();
 
     /** One heap APN configuration profile row (mirrors {@code epc_apn_profile}). */
@@ -42,17 +49,69 @@ public final class HeapHssRepository implements HssRepository {
 
     @Override
     public void setServingMme(Imsi imsi, String host) {
-        find(imsi).ifPresent(r -> r.setServingMmeHost(host));
+        // Mutate the stored row, not find()'s APN-overlay copy (which is discarded).
+        SubscriberRecord rec = rows.get(imsi.digits());
+        if (rec != null) {
+            rec.setServingMmeHost(host);
+        }
     }
 
     @Override
     public void setPurged(Imsi imsi, boolean purged) {
-        find(imsi).ifPresent(r -> r.setPurged(purged));
+        // Mutate the stored row, not find()'s APN-overlay copy (which is discarded).
+        SubscriberRecord rec = rows.get(imsi.digits());
+        if (rec != null) {
+            rec.setPurged(purged);
+        }
+    }
+
+    @Override
+    public void setEnabled(Imsi imsi, boolean enabled) {
+        find(imsi).ifPresent(r -> {
+            SubscriberProfile p = r.profile();
+            SubscriberProfile np = new SubscriberProfile(
+                    p.imsi(), p.msisdn(), enabled, p.homePlmn(), p.apns(),
+                    p.defaultApn(), p.subscribedQos(), p.chargingCharacteristics());
+            SubscriberRecord nr = new SubscriberRecord(np, r.sqn());
+            copyVolatileState(r, nr);
+            rows.put(r.imsi().digits(), nr);
+        });
     }
 
     @Override
     public void setImsScscf(Imsi imsi, String uri) {
-        find(imsi).ifPresent(r -> r.setImsScscfUri(uri));
+        // Mutate the stored row, not find()'s APN-overlay copy (which is discarded).
+        SubscriberRecord rec = rows.get(imsi.digits());
+        if (rec != null) {
+            rec.setImsScscfUri(uri);
+        }
+    }
+
+    @Override
+    public void setScscfRoute(Imsi imsi, ScscfRoute route) {
+        SubscriberRecord rec = rows.get(imsi.digits());
+        if (rec == null || route == null) {
+            return;
+        }
+        rec.setImsScscfUri(route.name());
+        rec.setScscfOriginHost(route.originHost());
+        rec.setScscfOriginRealm(route.originRealm());
+    }
+
+    @Override
+    public Optional<ScscfRoute> scscfRoute(Imsi imsi) {
+        SubscriberRecord rec = rows.get(imsi.digits());
+        if (rec == null) {
+            return Optional.empty();
+        }
+        String name = rec.imsScscfUri() != null ? rec.imsScscfUri() : rec.scscfUri();
+        return name == null ? Optional.empty()
+                : Optional.of(new ScscfRoute(name, rec.scscfOriginHost(), rec.scscfOriginRealm()));
+    }
+
+    @Override
+    public void resetSqn(Imsi imsi, long sqn) {
+        row(imsi).resetSqn(sqn);
     }
 
     @Override
@@ -94,19 +153,25 @@ public final class HeapHssRepository implements HssRepository {
 
     @Override
     public void saveImsIdentity(Imsi imsi, String impi, List<String> impus, String serviceProfileJson) {
-        find(imsi).ifPresent(r -> {
-            r.setImpi(impi);
-            r.setImpus(impus);
-            r.setServiceProfileJson(serviceProfileJson);
-        });
+        // Mutate the stored row, not find()'s APN-overlay copy (which is discarded).
+        SubscriberRecord rec = rows.get(imsi.digits());
+        if (rec == null) {
+            return;
+        }
+        rec.setImpi(impi);
+        rec.setImpus(impus);
+        rec.setServiceProfileJson(serviceProfileJson);
     }
 
     @Override
     public void setImpuRegState(Imsi imsi, String state, String scscfUri) {
-        find(imsi).ifPresent(r -> {
-            r.setImpuRegState(state);
-            r.setScscfUri(scscfUri);
-        });
+        // Mutate the stored row, not find()'s APN-overlay copy (which is discarded).
+        SubscriberRecord rec = rows.get(imsi.digits());
+        if (rec == null) {
+            return;
+        }
+        rec.setImpuRegState(state);
+        rec.setScscfUri(scscfUri);
     }
 
     @Override
@@ -148,6 +213,87 @@ public final class HeapHssRepository implements HssRepository {
         }
     }
 
+    // ------------------------------------------------------------------ HLR (MAP)
+
+    @Override
+    public Location location(Imsi imsi) {
+        return hlrLocations.getOrDefault(imsi.digits(), Location.NONE);
+    }
+
+    @Override
+    public Subscription subscription(Imsi imsi) {
+        return hlrSubscriptions.getOrDefault(imsi.digits(), Subscription.DEFAULT);
+    }
+
+    @Override
+    public List<ApnMapData> apnMapData(Imsi imsi) {
+        ConcurrentHashMap<String, String[]> encodings = apnMapEncodings.get(imsi.digits());
+        List<ApnMapData> out = new ArrayList<>();
+        ConcurrentHashMap<String, ApnProfileRow> profiles = apnProfiles.get(imsi.digits());
+        if (profiles == null) {
+            return out;
+        }
+        List<ApnProfileRow> ordered = new ArrayList<>(profiles.values());
+        ordered.sort(Comparator.comparing(r -> r.apn().apn()));
+        for (ApnProfileRow r : ordered) {
+            String[] enc = encodings == null ? null : encodings.get(r.apn().apn());
+            out.add(new ApnMapData(r.apn().apn(), r.apn().pdnType().name(),
+                    r.chargingCharacteristics(), enc == null ? null : enc[0],
+                    enc == null ? null : enc[1]));
+        }
+        return out;
+    }
+
+    @Override
+    public void setVlrLocation(Imsi imsi, String vlrNumber, String mscNumber) {
+        hlrLocations.compute(imsi.digits(), (k, old) -> new Location(vlrNumber, mscNumber,
+                old == null ? null : old.sgsnNumber(), old == null ? null : old.sgsnAddress()));
+        clearPurged(imsi);
+    }
+
+    @Override
+    public void setSgsnLocation(Imsi imsi, String sgsnNumber, String sgsnAddress) {
+        hlrLocations.compute(imsi.digits(), (k, old) -> new Location(
+                old == null ? null : old.vlrNumber(), old == null ? null : old.mscNumber(),
+                sgsnNumber, sgsnAddress));
+        clearPurged(imsi);
+    }
+
+    /** A fresh location update clears the purge mark, as the JDBC statement does. */
+    private void clearPurged(Imsi imsi) {
+        SubscriberRecord rec = rows.get(imsi.digits());
+        if (rec != null) {
+            rec.setPurged(false);
+        }
+    }
+
+    @Override
+    public void clearVlrLocation(Imsi imsi) {
+        hlrLocations.computeIfPresent(imsi.digits(), (k, old) -> new Location(null, null,
+                old.sgsnNumber(), old.sgsnAddress()));
+    }
+
+    @Override
+    public void clearSgsnLocation(Imsi imsi) {
+        hlrLocations.computeIfPresent(imsi.digits(), (k, old) -> new Location(
+                old.vlrNumber(), old.mscNumber(), null, null));
+    }
+
+    @Override
+    public void setApnMapEncodings(Imsi imsi, String apn, String pdpTypeHex, String qosSubscribedHex) {
+        apnMapEncodings.computeIfAbsent(imsi.digits(), k -> new ConcurrentHashMap<>())
+                .compute(apn, (k, old) -> new String[] {
+                        pdpTypeHex == null && old != null ? old[0] : pdpTypeHex,
+                        qosSubscribedHex == null && old != null ? old[1] : qosSubscribedHex});
+    }
+
+    /** Test/lab provisioning of the HLR-only subscription flags (no admin field yet). */
+    public void setHlrSubscription(Imsi imsi, String bearerServicesCsv, String teleservicesCsv,
+                                   boolean roamingAllowed) {
+        hlrSubscriptions.put(imsi.digits(),
+                new Subscription(bearerServicesCsv, teleservicesCsv, roamingAllowed));
+    }
+
     /**
      * Overlay relational APN profile rows onto the record when present; with no rows the
      * saved profile stays untouched (back-compat with the {@code apns_csv} era).
@@ -174,13 +320,26 @@ public final class HeapHssRepository implements HssRepository {
         SubscriberProfile np = new SubscriberProfile(p.imsi(), p.msisdn(), p.enabled(), p.homePlmn(),
                 apns, defaultApn, p.subscribedQos(), p.chargingCharacteristics());
         SubscriberRecord out = new SubscriberRecord(np, rec.sqn());
-        out.setServingMmeHost(rec.servingMmeHost());
-        out.setPurged(rec.purged());
-        out.setImsScscfUri(rec.imsScscfUri());
-        out.setImpi(rec.impi());
-        out.setImpus(rec.impus());
-        out.setServiceProfileJson(rec.serviceProfileJson());
+        copyVolatileState(rec, out);
         return out;
+    }
+
+    /**
+     * Copy every field that lives outside the immutable {@link SubscriberProfile}. An
+     * overlay copy (APN rows) or a flag rebuild must keep all of them: losing one is a
+     * silent write loss on the next read.
+     */
+    private static void copyVolatileState(SubscriberRecord from, SubscriberRecord to) {
+        to.setServingMmeHost(from.servingMmeHost());
+        to.setPurged(from.purged());
+        to.setImsScscfUri(from.imsScscfUri());
+        to.setImpi(from.impi());
+        to.setImpus(from.impus());
+        to.setServiceProfileJson(from.serviceProfileJson());
+        to.setImpuRegState(from.impuRegState());
+        to.setScscfUri(from.scscfUri());
+        to.setScscfOriginHost(from.scscfOriginHost());
+        to.setScscfOriginRealm(from.scscfOriginRealm());
     }
 
     private SubscriberRecord row(Imsi imsi) {

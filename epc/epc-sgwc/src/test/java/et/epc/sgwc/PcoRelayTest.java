@@ -29,7 +29,7 @@ class PcoRelayTest {
                 0x1234, 42, (byte) 1,
                 List.of(
                         Gtpv2Ies.causeAccepted(),
-                        new Gtpv2Ie(Gtpv2Ie.FTEID, 0, Gtpv2Ies.encodeFteid(
+                        new Gtpv2Ie(Gtpv2Ie.FTEID, 1, Gtpv2Ies.encodeFteid(
                                 new GtpFteid(0x77b, pgw, 6))),
                         new Gtpv2Ie(Gtpv2Ie.PDN_ADDRESS, 0, Gtpv2Ies.encodePaa(
                                 InetAddress.getByName("10.64.0.7"))),
@@ -54,7 +54,7 @@ class PcoRelayTest {
                 0x1234, 43, (byte) 1,
                 List.of(
                         Gtpv2Ies.causeAccepted(),
-                        new Gtpv2Ie(Gtpv2Ie.FTEID, 0, Gtpv2Ies.encodeFteid(
+                        new Gtpv2Ie(Gtpv2Ie.FTEID, 1, Gtpv2Ies.encodeFteid(
                                 new GtpFteid(0x77c, pgw, 7))),
                         new Gtpv2Ie(Gtpv2Ie.BEARER_CONTEXT, 0, Gtpv2Ies.encodeBearerContext((byte) 5,
                                 new GtpFteid(0x55ab, pgw, 5), Gtpv2Ies.causeAccepted()))));

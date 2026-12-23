@@ -53,7 +53,7 @@ public class SoftHangWatchdog {
         });
         long period = Math.max(5L, intervalSeconds);
         scheduler.scheduleWithFixedDelay(this::scan, period, period, TimeUnit.SECONDS);
-        LOG.info("SoftHangWatchdog interval=%ds stale=%ds", period, staleSeconds);
+        LOG.info("SoftHangWatchdog interval={}s stale={}s", period, staleSeconds);
     }
 
     @PreDestroy
@@ -100,7 +100,7 @@ public class SoftHangWatchdog {
             suspects++;
         }
         if (suspects > 0) {
-            LOG.info("soft-hang suspects=%d node=%s", suspects, local);
+            LOG.info("soft-hang suspects={} node={}", suspects, local);
         }
         return suspects;
     }

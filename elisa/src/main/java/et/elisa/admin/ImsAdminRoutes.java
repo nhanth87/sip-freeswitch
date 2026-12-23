@@ -22,16 +22,21 @@ import java.net.URI;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 @Path("/admin")
 public class ImsAdminRoutes {
+
+    private static final Logger LOG = LogManager.getLogger(ImsAdminRoutes.class);
 
     @Inject PortalAuthService auth;
     @Inject AdminPageRenderer pages;
     @Inject AdminNavRenderer nav;
     @Inject ImsRoleFlags roles;
     @Inject DiameterRaBridge diameter;
+    @Inject et.elisa.ims.cx.CxClient cxClient;
     @Inject HssLiteService hss;
     @Inject BindingStore bindings;
     @Inject ElisaProfileService sleeProfiles;
@@ -44,12 +49,17 @@ public class ImsAdminRoutes {
     @ConfigProperty(name = "sf.admin.api-key")
     String apiKey;
 
-    @ConfigProperty(name = "sf.admin.dev-login", defaultValue = "true")
-    boolean devLogin;
+    /** W15: the one explicit lab switch — off by default, WARN at every start (StartupSecrets). */
+    @ConfigProperty(name = "sf.lab", defaultValue = "false")
+    boolean lab;
 
-    /** Lab-only AKA defaults (TS 35.208-style); forbidden when dev-login=false. */
-    private static final String LAB_KI = "00112233445566778899aabbccddeeff";
-    private static final String LAB_OPC = "000102030405060708090a0b0c0d0e0f";
+    /**
+     * Lab-only AKA material: TS 35.208 §4.3.1 test set 1 (K and OPC as printed in the
+     * spec text). A node may never silently invent subscriber keys; outside the lab
+     * switch the form must carry explicit ki/opc.
+     */
+    static final String LAB_KI = "465b5ce8b199b49faa5f0a2ee238a6bc";
+    static final String LAB_OPC = "cd63cb71954a9f4e48a5994e37a02baf";
 
     @ConfigProperty(name = "sf.cluster.node-id", defaultValue = "elisa-1")
     String nodeId;
@@ -61,9 +71,11 @@ public class ImsAdminRoutes {
                           @HeaderParam("Cookie") String cookie,
                           @HeaderParam("X-SF-Admin-Key") String key,
                           @QueryParam("key") String keyQ) {
-        requireAdmin(cookie, key, keyQ);
-        Map<String, String> vars = nav.vars(auth.resolve(cookie).orElse(null), "/admin/" + page, true);
+        AdminAccess.Principal p = requireAdmin(cookie, key, keyQ);
+        Map<String, String> vars = nav.vars(p.session(), "/admin/" + page, p.apiKey());
         vars.put("{{TOKEN}}", "");
+        vars.put("{{CSRF_TOKEN}}", AdminAccess.csrfToken(p, apiKey));
+        AdminNotices.fill(vars, null, null);
         return Response.ok(pages.page(page + ".html", vars)).build();
     }
 
@@ -77,15 +89,18 @@ public class ImsAdminRoutes {
         boolean cxReady = diameter.peerReady();
         boolean cxBound = diameter.bound();
         boolean cxConnected = diameter.peerConnected();
+        String hssMode = cxClient == null ? "remote" : cxClient.mode();
+        boolean embedded = "embedded".equals(hssMode);
         String cxTruth;
-        if (roles.hss()) {
-            cxTruth = "local HSS-lite (Cx peer N/A) <span class=\"badge ok\">OK</span>";
+        if (embedded) {
+            cxTruth = "n/a <span class=\"badge warn\">EMBEDDED HSS-LITE</span> (lab mode, no Diameter link)";
         } else if (cxReady) {
             cxTruth = "true <span class=\"badge ok\">UP</span> (CER/CEA)";
         } else {
-            cxTruth = "false <span class=\"badge mute\">DOWN</span>"
+            cxTruth = "<span class=\"badge err\">Cx link DOWN</span> peerReady=false"
                     + (cxBound ? " bound+LISTEN≠ready" : " unbound")
-                    + (cxConnected ? " tcp=up" : " tcp=down");
+                    + (cxConnected ? " tcp=up" : " tcp=down")
+                    + " — REGISTER/INVITE answered 504";
         }
         String ispnMode = ispn == null || !ispn.enabled() ? "off" : ispn.modeLabel();
         String ispnCluster = ispn == null ? "-" : ispn.clusterName();
@@ -117,9 +132,12 @@ public class ImsAdminRoutes {
                 + row("cxRaBound", Boolean.toString(cxBound))
                 + row("cxPeerConnected", Boolean.toString(cxConnected))
                 + row("cxPeerReady", cxTruth)
+                + row("hssMode", AdminPageRenderer.esc(hssMode)
+                        + (embedded ? " <span class=\"badge warn\">lab</span>" : ""))
+                + row("cxPending", cxClient == null ? "0" : Integer.toString(cxClient.pendingCount()))
                 + row("eslLive", eslTruth)
-                + row("hssLite", Boolean.toString(roles.hss())
-                        + (roles.hss() ? "" : " — remote Cx via ra-diameter"))
+                + row("hssLite", Boolean.toString(roles.hss() && embedded)
+                        + (embedded ? " (embedded mode)" : " off in remote mode — Cx via ra-diameter"))
                 + row("chargingMaster", Boolean.toString(roles.featureCharging())
                         + (cgratesConfig == null ? ""
                         : " dualWrite=" + cgratesConfig.dualWrite()
@@ -176,27 +194,65 @@ public class ImsAdminRoutes {
                                 @FormParam("enabled") String enabled,
                                 @HeaderParam("Cookie") String cookie,
                                 @HeaderParam("X-SF-Admin-Key") String key,
-                                @QueryParam("key") String keyQ) {
-        requireAdmin(cookie, key, keyQ);
-        int port = 5060;
-        try {
-            if (peerPort != null && !peerPort.isBlank()) {
-                port = Integer.parseInt(peerPort.trim());
-            }
-        } catch (NumberFormatException ignored) {
-            // default
-        }
-        int prio = 100;
-        try {
-            if (priority != null && !priority.isBlank()) {
-                prio = Integer.parseInt(priority.trim());
-            }
-        } catch (NumberFormatException ignored) {
-            // default
+                                @QueryParam("key") String keyQ,
+                                @FormParam("csrf") String csrf,
+                                @HeaderParam("X-SF-CSRF") String csrfHeader) {
+        AdminAccess.Principal p = requireAdmin(cookie, key, keyQ);
+        AdminAccess.requireCsrf(p, csrf, csrfHeader);
+        // S10.4: the service rewrites bad numbers/kinds silently; reject at the boundary.
+        TrunkForm form = parseTrunkForm(peerPort, priority, kind, transport);
+        if (form.error() != null) {
+            return Response.seeOther(URI.create("/admin/trunks?error=" + form.error())).build();
         }
         boolean on = enabled == null || "true".equalsIgnoreCase(enabled) || "on".equalsIgnoreCase(enabled);
-        trunks.upsert(id, name, peerHost, port, transport, sipUri, on, tenantId, kind, prio);
+        trunks.upsert(id, name, peerHost, form.port(), form.transport(), sipUri, on, tenantId,
+                form.kind(), form.priority());
         return Response.seeOther(URI.create("/admin/trunks")).build();
+    }
+
+    /** Validated trunk form; {@code error} is the redirect code, never a silent default. */
+    record TrunkForm(int port, int priority, String kind, String transport, String error) {
+    }
+
+    static TrunkForm parseTrunkForm(String peerPort, String priority, String kind, String transport) {
+        int port = 5060;
+        if (peerPort != null && !peerPort.isBlank()) {
+            try {
+                port = Integer.parseInt(peerPort.trim());
+            } catch (NumberFormatException e) {
+                return new TrunkForm(5060, 100, SipTrunkEntity.KIND_ISC, "UDP", "port");
+            }
+            if (port < 1 || port > 65535) {
+                return new TrunkForm(5060, 100, SipTrunkEntity.KIND_ISC, "UDP", "port");
+            }
+        }
+        int prio = 100;
+        if (priority != null && !priority.isBlank()) {
+            try {
+                prio = Integer.parseInt(priority.trim());
+            } catch (NumberFormatException e) {
+                return new TrunkForm(port, 100, SipTrunkEntity.KIND_ISC, "UDP", "priority");
+            }
+            if (prio < 1 || prio > 1000) {
+                return new TrunkForm(port, 100, SipTrunkEntity.KIND_ISC, "UDP", "priority");
+            }
+        }
+        String k = SipTrunkEntity.KIND_ISC;
+        if (kind != null && !kind.isBlank()) {
+            k = kind.trim().toUpperCase(java.util.Locale.ROOT);
+            if (!SipTrunkEntity.KIND_ISC.equals(k) && !SipTrunkEntity.KIND_MRF.equals(k)
+                    && !SipTrunkEntity.KIND_PSTN.equals(k)) {
+                return new TrunkForm(port, prio, SipTrunkEntity.KIND_ISC, "UDP", "kind");
+            }
+        }
+        String tr = "UDP";
+        if (transport != null && !transport.isBlank()) {
+            tr = transport.trim().toUpperCase(java.util.Locale.ROOT);
+            if (!"UDP".equals(tr) && !"TCP".equals(tr) && !"TLS".equals(tr)) {
+                return new TrunkForm(port, prio, k, "UDP", "transport");
+            }
+        }
+        return new TrunkForm(port, prio, k, tr, null);
     }
 
     @GET
@@ -250,8 +306,11 @@ public class ImsAdminRoutes {
                                      @FormParam("ifcJson") String ifcJson,
                                      @HeaderParam("Cookie") String cookie,
                                      @HeaderParam("X-SF-Admin-Key") String key,
-                                     @QueryParam("key") String keyQ) {
-        requireAdmin(cookie, key, keyQ);
+                                     @QueryParam("key") String keyQ,
+                                     @FormParam("csrf") String csrf,
+                                     @HeaderParam("X-SF-CSRF") String csrfHeader) {
+        AdminAccess.Principal p = requireAdmin(cookie, key, keyQ);
+        AdminAccess.requireCsrf(p, csrf, csrfHeader);
         saveSipUser(sipUser, sipPassword, displayName, msisdn, impi, impu, ki, opc, amf, ifcJson);
         return Response.seeOther(URI.create("/admin/subscribers")).build();
     }
@@ -262,8 +321,15 @@ public class ImsAdminRoutes {
     @Transactional
     public Response createLabPair(@HeaderParam("Cookie") String cookie,
                                   @HeaderParam("X-SF-Admin-Key") String key,
-                                  @QueryParam("key") String keyQ) {
-        requireAdmin(cookie, key, keyQ);
+                                  @QueryParam("key") String keyQ,
+                                  @FormParam("csrf") String csrf,
+                                  @HeaderParam("X-SF-CSRF") String csrfHeader) {
+        AdminAccess.Principal p = requireAdmin(cookie, key, keyQ);
+        AdminAccess.requireCsrf(p, csrf, csrfHeader);
+        if (!lab) {
+            throw new WebApplicationException("lab pair is a lab-only helper (sf.lab=false)",
+                    Response.Status.FORBIDDEN);
+        }
         saveSipUser("alice", "alice", "User A", null, null, null, null, null, null, "{\"skip\":true}");
         saveSipUser("bob", "bob", "User B", null, null, null, null, null, null, "{\"skip\":true}");
         return Response.seeOther(URI.create("/admin/subscribers")).build();
@@ -278,19 +344,10 @@ public class ImsAdminRoutes {
         if (user == null || user.isBlank()) {
             throw new WebApplicationException("SIP user required", Response.Status.BAD_REQUEST);
         }
-        // W2-a hardening: no silent default Ki in prod — explicit material required.
-        boolean labDefaults = devLogin;
-        String kiHex = blankToNull(ki);
-        String opcHex = blankToNull(opc);
-        if (kiHex == null || opcHex == null) {
-            if (!labDefaults) {
-                throw new WebApplicationException(
-                        "ki and opc required (no default keys outside dev-login lab)",
-                        Response.Status.BAD_REQUEST);
-            }
-            kiHex = LAB_KI;
-            opcHex = LAB_OPC;
-        }
+        // W2-a/W15: no silent default Ki — explicit material required outside the lab switch.
+        Keys keys = resolveKeyMaterial(ki, opc, lab);
+        String kiHex = keys.kiHex();
+        String opcHex = keys.opcHex();
         ImsSubscriber s = new ImsSubscriber();
         s.impi = impi != null && !impi.isBlank() ? impi.trim() : ImsIdentityKeys.impi(user, realm);
         s.impu = impu != null && !impu.isBlank() ? impu.trim() : ImsIdentityKeys.impu(user, realm);
@@ -307,6 +364,28 @@ public class ImsAdminRoutes {
             sleeProfiles.upsertSubscriber(saved);
         }
     }
+
+    /**
+     * Explicit ki/opc outside the lab switch ({@code sf.lab}); inside it the public
+     * TS 35.208 test pair — never with real subscriber data (WARN on every use).
+     */
+    static Keys resolveKeyMaterial(String ki, String opc, boolean lab) {
+        String kiHex = blankToNull(ki);
+        String opcHex = blankToNull(opc);
+        if (kiHex != null && opcHex != null) {
+            return new Keys(kiHex, opcHex, false);
+        }
+        if (!lab) {
+            throw new WebApplicationException(
+                    "ki and opc required (no default keys outside the sf.lab lab switch)",
+                    Response.Status.BAD_REQUEST);
+        }
+        LOG.warn("LAB MODE (sf.lab=true): subscriber provisioned with the public TS 35.208 test"
+                + " ki/opc — never with real subscriber data");
+        return new Keys(LAB_KI, LAB_OPC, true);
+    }
+
+    record Keys(String kiHex, String opcHex, boolean labFallback) {}
 
     private static String blankToNull(String s) {
         return s == null || s.isBlank() ? null : s.trim();
@@ -334,15 +413,9 @@ public class ImsAdminRoutes {
         return sb.append("</tbody></table>").toString();
     }
 
-    private void requireAdmin(String cookie, String key, String keyQ) {
-        PortalAuthService.Session session = auth.resolve(cookie).orElse(null);
-        if (session != null && session.isAdmin()) {
-            return;
-        }
-        if (apiKey != null && (apiKey.equals(key) || apiKey.equals(keyQ))) {
-            return;
-        }
-        throw new WebApplicationException(Response.Status.FORBIDDEN);
+    private AdminAccess.Principal requireAdmin(String cookie, String key, String keyQ) {
+        return AdminAccess.requireAdmin(
+                AdminAccess.resolve(auth, apiKey, cookie, key, keyQ));
     }
 
     private static String row(String k, String v) {

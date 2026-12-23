@@ -26,7 +26,8 @@ dist (bool: join elisa-cluster).
   valueFrom: {secretKeyRef: {name: {{ $root.Values.dbSecret }}, key: password}}
 - {name: SF_HTML_DIR, value: /html}
 - {name: SF_FS_CONF_DIR, value: /html}
-- {name: SF_ADMIN_DEV_LOGIN, value: "{{ $root.Values.adminDevLogin }}"}
+{{/* W15: no dev-login switch — the secrets come from the lab secret and the first
+     console login forces a new password (PortalAuthService). */}}
 - name: SF_ADMIN_API_KEY
   valueFrom: {secretKeyRef: {name: {{ $root.Values.labSecret }}, key: admin-api-key}}
 - name: SF_ADMIN_SESSION_HMAC_SECRET

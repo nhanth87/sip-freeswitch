@@ -10,6 +10,9 @@ javaOpts: "-Djava.net.preferIPv4Stack=true -Xms64m -Xmx256m -XX:+UseSerialGC"
 
 # Secret with key `password` for the EPC database (created by deploy/k8s/lab.sh — never in git).
 dbSecret: epc-db
+# Secret with key `kek-hex`: the HSS/AuC key-encryption-key (W15 — no public default KEK;
+# a missing KEK stops every epc-host node at start, JdbcSecretStore refuses it).
+kekSecret: epc-kek
 
 postgres:
   image: postgres:16

@@ -111,7 +111,7 @@ class PeerPreClaimTwoNodeTest {
                 "10.0.0.2", 5060, "UDP", 7L,
                 "sip:alice@ims.lab", "ua-from", "sip:bob@ims.lab", "scscf-to",
                 "sip:alice@10.0.0.9:5060", "sip:1000@10.0.0.2:5060",
-                "INVITE", "sip:alice@ims.lab", "far-uac"), () -> callId);
+                "INVITE", "sip:alice@ims.lab", "far-uac", null), () -> callId);
         cmp.setSipHaEnricher(live::exportPortable);
         cmp.save(new InviteCmpSnapshot(
                 callId, "fs-1", "251911",

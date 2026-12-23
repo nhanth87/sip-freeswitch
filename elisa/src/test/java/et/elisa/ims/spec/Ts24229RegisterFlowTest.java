@@ -19,6 +19,7 @@ import et.elisa.ims.support.ImsTestSupport;
 import et.elisa.ims.support.UeAka;
 import et.elisa.ims.support.ImsTestSupport.CapturingRa;
 import et.elisa.persist.ImsSubscriber;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
@@ -44,9 +45,13 @@ class Ts24229RegisterFlowTest {
     /** RFC 3310 §3.2 nonce = base64(RAND ‖ AUTN). */
     private static final String NONCE = AkaMd5.nonce(AkaMd5.parseHex(RAND), AkaMd5.parseHex(AUTN));
 
-    /** RFC 3310 answer of a UE whose RES equals {@code res}. */
+    /**
+     * RFC 3310 answer of a UE whose RES equals {@code res}, as the P-CSCF forwards it:
+     * the S-CSCF only verifies a response of a REGISTER that is integrity protected
+     * (TS 24.229 §5.4.1.2.1), the P-CSCF inserts that parameter (§5.2.2.2 step 1).
+     */
     private static String akaAuth(String nonce, byte[] res) {
-        return UeAka.authorization(IMPI, "ims.lab", "sip:ims.lab", nonce, res);
+        return UeAka.withIntegrity(UeAka.authorization(IMPI, "ims.lab", "sip:ims.lab", nonce, res), "yes");
     }
 
     @Nested
@@ -155,8 +160,14 @@ class Ts24229RegisterFlowTest {
 
             SendResponse r = ra.ofType(SendResponse.class).getFirst();
             assertEquals(200, r.statusCode());
-            assertEquals("<sip:scscf.ims.lab:5060;lr>", r.headers().get("Service-Route"),
-                    "TS 24.229 Service-Route must point at S-CSCF with lr");
+            String serviceRoute = r.headers().get("Service-Route");
+            assertNotNull(serviceRoute);
+            // TS 24.229 §5.4.1.2.2F c) A: a distinct URI per registration, marking the
+            // UE-originating case via the "orig" parameter (§5.4.3.1).
+            assertTrue(serviceRoute.startsWith("<sip:") && serviceRoute.endsWith("@scscf.ims.lab:5060;lr;orig>"),
+                    "per-registration Service-Route with the orig parameter: " + serviceRoute);
+            assertTrue(serviceRoute.length() > "<sip:@scscf.ims.lab:5060;lr;orig>".length(),
+                    "a non-empty per-registration user part: " + serviceRoute);
             assertEquals(path, r.headers().get("Path"));
             assertEquals(1, bindings.upserts.get());
             assertEquals(CONTACT, bindings.lastContact.get());
@@ -219,8 +230,27 @@ class Ts24229RegisterFlowTest {
                     akaAuth(NONCE, XRES), null), null);
 
             assertEquals(200, ra.ofType(SendResponse.class).getFirst().statusCode());
-            assertEquals(0, bindings.lastExpires.get().intValue(),
-                    "expires=0 must reach BindingStore for de-registration");
+            assertEquals(1, bindings.deregisterContactCalls.get(),
+                    "expires=0 must deregister the named contact (TS 24.229 §5.4.1.4.1)");
+        }
+
+        /**
+         * TS 24.229 §5.4.1.2.3A: a challenge response that does not match the expected
+         * REGISTER request - here a challenge issued for another Call-ID - is 403.
+         */
+        @Test
+        void protectedRegisterWithAChallengeOfAnotherCallId_403() {
+            CapturingRa ra = new CapturingRa();
+            RecordingHss hss = new RecordingHss();
+            hss.seed(CALL, IMPI, IMPU, XRES, NONCE);
+            RecordingBindings bindings = new RecordingBindings();
+            ScscfRegisterSbb sbb = sbb(ra, new StubCx(), hss, bindings, null);
+
+            sbb.onEvent(new SipRegisterEvent("another-call-id", "sip:" + IMPI, IMPU, CONTACT, 3600,
+                    akaAuth(NONCE, XRES), null), null);
+
+            assertEquals(403, ra.ofType(SendResponse.class).getFirst().statusCode());
+            assertEquals(0, bindings.upserts.get(), "no registration for a mismatched challenge");
         }
 
         @Test
@@ -245,8 +275,9 @@ class Ts24229RegisterFlowTest {
             hss.seed(CALL, IMPI, IMPU, XRES, NONCE);
             ScscfRegisterSbb sbb = sbb(ra, new StubCx(), hss, new RecordingBindings(), null);
             sbb.onEvent(new SipRegisterEvent(CALL, "sip:" + IMPI, IMPU, CONTACT, 3600,
-                    "Digest username=\"" + IMPI + "\", realm=\"ims.lab\", nonce=\"" + NONCE
-                            + "\", uri=\"sip:ims.lab\", response=\"" + AkaMd5.toHex(XRES) + "\"", null), null);
+                    UeAka.withIntegrity("Digest username=\"" + IMPI + "\", realm=\"ims.lab\", nonce=\""
+                            + NONCE + "\", uri=\"sip:ims.lab\", response=\"" + AkaMd5.toHex(XRES) + "\"",
+                            "yes"), null), null);
             assertEquals(403, ra.ofType(SendResponse.class).getFirst().statusCode());
         }
     }
@@ -267,13 +298,40 @@ class Ts24229RegisterFlowTest {
             byte[] opc = AkaMd5.parseHex("cd63cb71954a9f4e48a5994e37a02baf");
 
             sbb.onEvent(new SipRegisterEvent(CALL, "sip:" + IMPI, IMPU, CONTACT, 3600,
-                    UeAka.resyncAuthorization(IMPI, "ims.lab", "sip:ims.lab", NONCE, ki, opc, 4242), null), null);
+                    UeAka.withIntegrity(UeAka.resyncAuthorization(
+                            IMPI, "ims.lab", "sip:ims.lab", NONCE, ki, opc, 4242), "yes"), null), null);
 
             assertEquals(401, ra.ofType(SendResponse.class).getFirst().statusCode());
             assertEquals(1, cx.resyncCalls.get());
             assertTrue(cx.lastRandAuts.get().startsWith(RAND), "SIP-Authorization = RAND ‖ AUTS");
             assertEquals(60, cx.lastRandAuts.get().length(), "16 + 14 octets");
             assertEquals(0, bindings.upserts.get(), "no registration on a resync round");
+        }
+
+        /**
+         * F10: TS 24.229 §5.4.1.2.3A says the S-CSCF sends "the stored RAND" with the AUTS
+         * (TS 33.203 §6.1.3 CM3, TS 29.229 §6.3.11). The RAND inside the UE's nonce is not
+         * the stored challenge and is never used.
+         */
+        @Test
+        void resyncUsesTheStoredRandNotTheNonceOfTheUe() {
+            CapturingRa ra = new CapturingRa();
+            RecordingHss hss = new RecordingHss();
+            hss.seed(CALL, IMPI, IMPU, XRES, NONCE);
+            StubCx cx = StubCx.okMar(RAND_AUTN, AkaMd5.toHex(XRES));
+            ScscfRegisterSbb sbb = sbb(ra, cx, hss, new RecordingBindings(), null);
+            byte[] ki = AkaMd5.parseHex("465b5ce8b199b49faa5f0a2ee238a6bc");
+            byte[] opc = AkaMd5.parseHex("cd63cb71954a9f4e48a5994e37a02baf");
+            // A nonce the S-CSCF never issued for this call.
+            String otherNonce = AkaMd5.nonce(AkaMd5.parseHex("33".repeat(16)), AkaMd5.parseHex(AUTN));
+
+            sbb.onEvent(new SipRegisterEvent(CALL, "sip:" + IMPI, IMPU, CONTACT, 3600,
+                    UeAka.withIntegrity(UeAka.resyncAuthorization(
+                            IMPI, "ims.lab", "sip:ims.lab", otherNonce, ki, opc, 4242), "yes"), null), null);
+
+            assertEquals(1, cx.resyncCalls.get());
+            assertTrue(cx.lastRandAuts.get().startsWith(RAND),
+                    "the stored RAND of the last 401, not the RAND of the UE's nonce");
         }
     }
 
@@ -313,7 +371,10 @@ class Ts24229RegisterFlowTest {
     static final class StubCx extends CxClient {
         Map<Integer, String> uar = CxCodec.uaaAvps("sip:scscf.ims.lab:5060");
         Map<Integer, String> mar = Map.of(CxCodec.RESULT_CODE, "2001");
-        Map<Integer, String> sar = CxCodec.saaOk();
+        Map<Integer, String> sar = Map.of(CxCodec.RESULT_CODE, "2001",
+                CxCodec.USER_DATA, "<IMSSubscription><PrivateID>" + IMPI + "</PrivateID><ServiceProfile>"
+                        + "<PublicIdentity><Identity>" + IMPU + "</Identity></PublicIdentity>"
+                        + "</ServiceProfile></IMSSubscription>");
         final AtomicInteger marCalls = new AtomicInteger();
         final AtomicInteger sarCalls = new AtomicInteger();
         final AtomicInteger resyncCalls = new AtomicInteger();
@@ -325,23 +386,30 @@ class Ts24229RegisterFlowTest {
             return cx;
         }
 
-        @Override public Map<Integer, String> uar(String impi, String impu) { return uar; }
+        @Override public boolean embedded() {
+            return true;
+        }
 
-        @Override public Map<Integer, String> mar(String impi, String impu, String callId) {
+        @Override public void uar(String impi, String impu, String dedupeKey, CxCallback cb) {
+            cb.onAnswer(CxAnswer.answer(uar));
+        }
+
+        @Override public void mar(String impi, String impu, String dedupeKey, CxCallback cb) {
             marCalls.incrementAndGet();
-            return mar;
+            cb.onAnswer(CxAnswer.answer(mar));
         }
 
-        @Override public Map<Integer, String> sar(String impi, String impu) {
+        @Override public void sar(String impi, String impu, int assignmentType, String dedupeKey,
+                                  CxCallback cb) {
             sarCalls.incrementAndGet();
-            return sar;
+            cb.onAnswer(CxAnswer.answer(sar));
         }
 
-        @Override public Map<Integer, String> marResync(String impi, String impu, String callId,
-                                                        String randAutsHex) {
+        @Override public void marResync(String impi, String impu, String dedupeKey,
+                                        String randAutsHex, CxCallback cb) {
             resyncCalls.incrementAndGet();
             lastRandAuts.set(randAutsHex);
-            return mar;
+            cb.onAnswer(CxAnswer.answer(mar));
         }
     }
 
@@ -391,6 +459,8 @@ class Ts24229RegisterFlowTest {
 
     static final class RecordingBindings extends BindingStore {
         final AtomicInteger upserts = new AtomicInteger();
+        final AtomicInteger deregisterContactCalls = new AtomicInteger();
+        final AtomicInteger deregisterAllCalls = new AtomicInteger();
         final AtomicReference<String> lastContact = new AtomicReference<>();
         final AtomicReference<Integer> lastExpires = new AtomicReference<>();
         final AtomicReference<String> lastPath = new AtomicReference<>();
@@ -411,6 +481,18 @@ class Ts24229RegisterFlowTest {
             lastPath.set(path);
             lastReceivedHost.set(receivedHost);
             lastReceivedPort.set(receivedPort);
+        }
+
+        @Override
+        public boolean deregisterContact(String impu, String contact) {
+            deregisterContactCalls.incrementAndGet();
+            return true; // the test seeds a prior registration
+        }
+
+        @Override
+        public List<String> deregisterAll(String impu) {
+            deregisterAllCalls.incrementAndGet();
+            return lastContact.get() == null ? List.of() : List.of(lastContact.get());
         }
     }
 }

@@ -170,6 +170,12 @@ public final class CachingHssRepository implements HssRepository {
     }
 
     @Override
+    public void setEnabled(Imsi imsi, boolean enabled) {
+        delegate.setEnabled(imsi, enabled);
+        invalidate(imsi);
+    }
+
+    @Override
     public void setImsScscf(Imsi imsi, String uri) {
         delegate.setImsScscf(imsi, uri);
         invalidate(imsi);
@@ -284,6 +290,14 @@ public final class CachingHssRepository implements HssRepository {
                 impuIndex.put(impuKey(impu), ImpuIndex.of(imsi));
             }
         }
+    }
+
+    /**
+     * Public invalidation seam for the admin API: drop the cached snapshot and
+     * its IMPU index entries so the next read hits Postgres.
+     */
+    public void invalidateSubscriber(Imsi imsi) {
+        invalidate(imsi);
     }
 
     private void invalidate(Imsi imsi) {

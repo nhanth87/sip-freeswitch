@@ -16,8 +16,8 @@
   --color-err: #f87171;
   --rail-w: 15.5rem;
   --rail-w-collapsed: 3.5rem;
-  --font-body: "DM Sans", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --font-body: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
   --admin-content-max: 72rem;
 }
 
@@ -486,3 +486,16 @@ body.sf-login {
   display: inline-block;
   padding-bottom: 0.15rem;
 }
+
+/* S10.5: rendered ?error=/?created= notices */
+.notice-slot:empty { display: none; }
+.notice {
+  margin: 0.75rem 0;
+  padding: 0.5rem 0.75rem;
+  border-left: 3px solid var(--color-line);
+  background: var(--color-ink-panel);
+  border-radius: 0.2rem;
+  font-family: var(--font-body);
+}
+.notice-error { border-left-color: #d9534f; }
+.notice-ok { border-left-color: var(--color-signal); }

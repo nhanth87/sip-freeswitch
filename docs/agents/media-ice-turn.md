@@ -24,7 +24,14 @@ UA  --RTP-->  coturn (TURN relay)  <-->  FreeSWITCH RTP
 
 `docker compose` runs **coturn** on `:3478` and publishes FreeSWITCH RTP `16384-16484/udp`.
 
-- Client: `GET /media/ice-config` (`rtpRedirect: true`)
+- Client: `GET /media/ice-config` (`rtpRedirect: true`) — TURN credentials are
+  **short-lived and per client**: `username=<expiry>:<client>`,
+  `credential=base64(HMAC-SHA1(secret, username))` (the coturn `use-auth-secret`
+  scheme, `TurnCredentials`). Secret = `sf.media.turn.auth-secret`, else the configured
+  `sf.media.turn.credential`; TTL `sf.media.turn.ttl-seconds` (default 300). With no
+  secret the answer carries no credential and a `turnError` instead of a default.
+  coturn must run with `use-auth-secret` + the same `static-auth-secret`. The admin
+  ICE page shows the username only.
 - FreeSWITCH Sofia `external`: ICE + accept peer TURN relays; **no bypass**
 - Elisa does **not** originate or forward RTP packets
 
@@ -34,7 +41,10 @@ UA  --RTP-->  coturn (TURN relay)  <-->  FreeSWITCH RTP
 
 ## Admin
 
-`/admin/codecs` (nav **ICE/TURN**) shows `rtp_redirect`; `/admin/status` includes `rtpRedirect`.
+`/admin/ice` (nav **ICE/TURN**, `/admin/codecs` redirects) shows `rtp_redirect`;
+`/admin/status` includes `rtpRedirect`. nginx does **not** restrict `/media/`: the
+endpoint is reachable wherever the HTTP edge is, which is why it hands out expiring
+credentials instead of the shared password.
 
 ## Note
 

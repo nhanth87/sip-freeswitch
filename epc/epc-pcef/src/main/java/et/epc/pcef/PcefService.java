@@ -5,8 +5,12 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 /**
  * PCEF: Gx policy via injected {@link PcrfClient} when {@code pcrfLive}
@@ -15,11 +19,18 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class PcefService {
 
+    private static final Logger LOG = LogManager.getLogger(PcefService.class);
+
     public enum Product { POSTPAID, PREPAID }
 
     private final AtomicLong ids = new AtomicLong(1);
     private final ConcurrentHashMap<Long, ChargingSession> sessions = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, List<String>> sessionRules = new ConcurrentHashMap<>();
+    /** Gx Session-Id -> the PCEF's in-flight Gx state of that IP-CAN session (TS 29.212 §5.6.2). */
+    private final ConcurrentHashMap<String, GxSession> gxSessions = new ConcurrentHashMap<>();
+    /** 3GPP-Charging-Id -> Gx Session-Id, the correlate the S5-C checkpoint carries. */
+    private final ConcurrentHashMap<Long, String> gxByChargingId = new ConcurrentHashMap<>();
+    private final CopyOnWriteArrayList<GxPolicyListener> gxListeners = new CopyOnWriteArrayList<>();
     private final List<Cdr> cdrs = new ArrayList<>();
     private final CdrStore store;
     private volatile boolean ocsLive;
@@ -149,6 +160,129 @@ public final class PcefService {
             return List.of();
         }
         return sessionRules.getOrDefault(chargingId, List.of());
+    }
+
+    // ---- Gx IP-CAN session state (TS 29.212 §5.6) -------------------------
+
+    /**
+     * Register the Gx session of one IP-CAN session before its CCR leaves
+     * (TS 29.212 §5.6.2). Idempotent: a repeated Create Session re-attach keeps the
+     * first record, so its CC-Request-Number never goes backwards.
+     */
+    public GxSession startGxSession(String sessionId, Imsi imsi, String apn, String ueIpv4,
+                                    long chargingId, int defaultEbi) {
+        Objects.requireNonNull(sessionId);
+        Objects.requireNonNull(imsi);
+        Objects.requireNonNull(apn);
+        GxSession session = gxSessions.computeIfAbsent(sessionId,
+                id -> new GxSession(id, imsi, apn, ueIpv4, chargingId, defaultEbi));
+        gxByChargingId.putIfAbsent(chargingId, sessionId);
+        return session;
+    }
+
+    public Optional<GxSession> gxSession(String sessionId) {
+        return sessionId == null ? Optional.empty() : Optional.ofNullable(gxSessions.get(sessionId));
+    }
+
+    public Optional<GxSession> gxSessionByChargingId(long chargingId) {
+        String id = gxByChargingId.get(chargingId);
+        return id == null ? Optional.empty() : gxSession(id);
+    }
+
+    /**
+     * Record the PCRF's answer to the CCR-I: event-trigger subscription (§4.5.3), installed
+     * rule names and default bearer QoS. No bearer notification - the S5-C procedure itself
+     * still waits for the Sxb establishment.
+     */
+    public Optional<GxSession> gxInitialPolicy(String sessionId, GxPolicy policy) {
+        GxSession session = gxSessions.get(sessionId);
+        if (session == null || policy == null) {
+            return Optional.empty();
+        }
+        if (!policy.accepted()) {
+            session.fail("Gx CCA-I Result-Code " + policy.resultCode());
+            return Optional.of(session);
+        }
+        session.subscribe(policy.eventTriggers());
+        session.applyRules(policy.installRuleNames(), policy.removeRuleNames());
+        session.defaultBearerQos(policy.defaultBearerQos());
+        // Keep the legacy per-charging-id rule view (admin/PcefSbb.rulesFor) in step.
+        installRules(session.chargingId(), policy.installRuleNames());
+        removeRules(session.chargingId(), policy.removeRuleNames());
+        return Optional.of(session);
+    }
+
+    /**
+     * Apply a CCA-U or RAR policy to its Gx session (TS 29.212 §4.5.2, §4.5.6, §4.5.8): a
+     * success replaces the event-trigger set, installs/removes the named PCC rules and updates the
+     * default bearer QoS; a failure marks the session FAILED with its Result-Code, so it is never
+     * silently treated as an accepted decision. Every listener sees the outcome.
+     */
+    public Optional<GxSession> gxPolicy(String sessionId, GxPolicy policy) {
+        GxSession session = sessionId == null ? null : gxSessions.get(sessionId);
+        if (session == null || policy == null) {
+            return Optional.empty();
+        }
+        if (policy.accepted()) {
+            session.recover();
+            session.subscribe(policy.eventTriggers());
+            session.applyRules(policy.installRuleNames(), policy.removeRuleNames());
+            session.defaultBearerQos(policy.defaultBearerQos());
+            installRules(session.chargingId(), policy.installRuleNames());
+            removeRules(session.chargingId(), policy.removeRuleNames());
+        } else {
+            session.fail("Gx Result-Code " + policy.resultCode());
+            LOG.warn("Gx policy refused session={} rc={} type={} n={}: no rule change applied",
+                    sessionId, policy.resultCode(), policy.requestType(), policy.requestNumber());
+        }
+        notifyGxListeners(session, policy);
+        return Optional.of(session);
+    }
+
+    /** A CCR-U (or RAR) got no answer: the session stays visible as failed with the reason. */
+    public Optional<GxSession> gxFailed(String sessionId, String reason) {
+        GxSession session = sessionId == null ? null : gxSessions.get(sessionId);
+        if (session == null) {
+            return Optional.empty();
+        }
+        session.fail(reason);
+        LOG.warn("Gx session {} failed: {}", sessionId, reason);
+        return Optional.of(session);
+    }
+
+    /** Forget the Gx session of a PDN connection that is gone; true when one was removed. */
+    public boolean endGxSession(long chargingId) {
+        String id = gxByChargingId.remove(chargingId);
+        sessionRules.remove(chargingId);
+        if (id == null) {
+            return false;
+        }
+        GxSession session = gxSessions.remove(id);
+        if (session != null) {
+            session.release();
+        }
+        return session != null;
+    }
+
+    /** Bearer-plane consumers of Gx decisions (the PGW-C registers its Sxb owner). */
+    public void addGxPolicyListener(GxPolicyListener listener) {
+        if (listener != null) {
+            gxListeners.add(listener);
+        }
+    }
+
+    public int gxSessionCount() {
+        return gxSessions.size();
+    }
+
+    private void notifyGxListeners(GxSession session, GxPolicy policy) {
+        for (GxPolicyListener listener : gxListeners) {
+            try {
+                listener.onGxPolicy(session, policy);
+            } catch (RuntimeException e) {
+                LOG.warn("Gx policy listener failed session={}: {}", session.sessionId(), e.toString());
+            }
+        }
     }
 
     public void setOcsLive(boolean live) {

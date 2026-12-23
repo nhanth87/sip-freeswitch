@@ -5,9 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <title>ELISA Dialplan</title>
   <script>(function(){try{var t=localStorage.getItem('sf-theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);else document.documentElement.setAttribute('data-theme','dark')}catch(e){document.documentElement.setAttribute('data-theme','dark')}})()</script>
-  <link rel="preconnect" href="https://fonts.googleapis.com"/>
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
-  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600;9..40,700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet"/>
   <link rel="stylesheet" href="/admin/static/admin.css"/>
   <script src="/admin/static/htmx.min.js"></script>
   <script defer src="/admin/static/sf-shell.js"></script>
@@ -15,7 +12,7 @@
   
 </head>
 <body class="sf-app" x-data="sfShell()">
-<div class="sf-layout" :class="{{'rail-collapsed': railCollapsed, 'rail-open': mobileOpen}}">
+<div class="sf-layout" :class="{'rail-collapsed': railCollapsed, 'rail-open': mobileOpen}">
   {{NAV_RAIL}}
   <div class="sf-content">
     <div class="sf-topbar">
@@ -28,6 +25,15 @@
     <main class="sf-main">
 
 <p class="eyebrow">Management</p><div class="ops-section-indent"><h1>Dialplan</h1>
+<p class="hint">Routing rules evaluated by the parked-call path (first enabled match by priority wins, 2 s cache). A saved rule is live within seconds; no Apply needed.</p>
+<form class="panel" method="post" action="/admin/dialplan" style="margin:1rem 0;display:grid;gap:.5rem;max-width:32rem">
+  <label>Name <input name="name" required maxlength="64"/></label>
+  <label>Destination regex <input name="destination" class="mono" required maxlength="255" placeholder="^1000$"/></label>
+  <label>Action / bridge target <input name="action" class="mono" required maxlength="255" placeholder="sofia/external/1000"/></label>
+  <label>Priority (1-9999) <input name="priority" type="number" min="1" max="9999" value="100" required/></label>
+  <label>Tenant id (optional) <input name="tenantId" class="mono"/></label>
+  <button class="btn btn-primary" type="submit">Add rule</button>
+</form>
 <div class="table-wrap" style="margin-top:1rem" hx-get="/admin/partial/dialplan-rows" hx-trigger="load" hx-swap="innerHTML">Loading…</div></div>
     </main>
   </div>

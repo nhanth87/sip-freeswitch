@@ -22,7 +22,7 @@ class JdbcDurableSinkTest {
         "session_id", "role", "imsi", "apn", "ebi", "owner_node_id", "generation",
         "ue_ipv4", "sgw_s1u_key", "sgw_s5u_key", "pgw_s5u_key", "charging_id",
         "pfcp_seid_hex", "s11c_teid", "pfcp_seid",
-        "mme_s11_key", "sgw_s5c_key", "pgw_s5c_key", "pgwc_peer", "s5c_teid"
+        "mme_s11_key", "sgw_s5c_key", "pgw_s5c_key", "pgwc_peer", "s5c_teid", "arp"
     };
 
     private static SessionCheckpoint cp(String id, String role, String owner, int s11cTeid) {
@@ -52,7 +52,6 @@ class JdbcDurableSinkTest {
         assertTrue(JdbcDurableSink.SQL_LOAD.contains("WHERE session_id = ?"));
         assertTrue(JdbcDurableSink.SQL_LOAD_BY_OWNER.contains("WHERE owner_node_id = ?"));
         assertTrue(JdbcDurableSink.SQL_FIND_BY_S11C_TEID.contains("WHERE s11c_teid = ? AND role = 'sgw'"));
-        assertTrue(JdbcDurableSink.SQL_FIND_BY_S11C_TEID.contains("LIMIT 1"));
 
         for (String col : COLS) {
             assertTrue(JdbcDurableSink.SQL_UPSERT.contains(col), col);
@@ -110,6 +109,41 @@ class JdbcDurableSinkTest {
         assertTrue(sink.findByS5cTeid(0x0101_0009).isEmpty());
     }
 
+    /** W9: two PDN connections of one UE share the S11 TEID; each has its own row and SEID. */
+    @Test
+    void oneS11TeidCarriesEveryPdnConnectionOfTheUe() {
+        State state = new State();
+        JdbcDurableSink sink = new JdbcDurableSink(dataSource(state));
+        SessionCheckpoint internet = new SessionCheckpoint("sgw|001010000000001/5", "sgw",
+                "001010000000001", "internet", 5, "n1", 1L, "10.64.0.2", null, null, null,
+                1L, "1", 0x11, 100L).withArp(0x64);
+        SessionCheckpoint ims = new SessionCheckpoint("sgw|001010000000001/6", "sgw",
+                "001010000000001", "ims", 6, "n1", 2L, "10.64.0.3", null, null, null,
+                2L, "2", 0x11, 101L).withArp(0x66);
+        sink.checkpoint(internet);
+        sink.checkpoint(ims);
+
+        assertEquals(2, sink.findAllByS11cTeid(0x11).size(), "both PDN connections on the UE tunnel");
+        assertEquals(0x64, sink.findByPfcpSeid(100L, "sgw").orElseThrow().arp());
+        assertEquals("ims", sink.findByPfcpSeid(101L, "sgw").orElseThrow().apn());
+        assertEquals(0x11, sink.findByImsi("001010000000001", "sgw").orElseThrow().s11cTeid());
+        assertTrue(sink.findByImsi("001010000000001", "pgw").isEmpty());
+    }
+
+    @Test
+    void selectSqlKeepsTheSpaceAfterSelect() {
+        // Regression (2026-12-19): the text-block form produced "SELECTsession_id", which
+        // Postgres rejects at runtime; the stub DataSource above matches on substrings and
+        // cannot see it. Guard the composed SQL strings directly.
+        for (String sql : java.util.List.of(JdbcDurableSink.SQL_LOAD, JdbcDurableSink.SQL_LOAD_BY_OWNER,
+                JdbcDurableSink.SQL_FIND_BY_S11C_TEID, JdbcDurableSink.SQL_FIND_BY_S5C_TEID,
+                JdbcDurableSink.SQL_FIND_BY_IMSI, JdbcDurableSink.SQL_FIND_BY_PFCP_SEID)) {
+            assertTrue(sql.startsWith("SELECT ") || sql.startsWith("SELECT\n"), sql);
+            assertFalse(sql.contains("SELECTsession_id"), sql);
+            assertTrue(sql.contains("session_id"), sql);
+        }
+    }
+
     private static final class State {
         final List<String> sqls = new CopyOnWriteArrayList<>();
         final Map<String, SessionCheckpoint> rows = new LinkedHashMap<>();
@@ -147,12 +181,12 @@ class JdbcDurableSinkTest {
     }
 
     private static PreparedStatement preparedStatement(State state, String sql) {
-        Object[] params = new Object[21];
+        Object[] params = new Object[22];
         return (PreparedStatement) Proxy.newProxyInstance(
                 PreparedStatement.class.getClassLoader(),
                 new Class<?>[]{PreparedStatement.class},
                 (proxy, method, args) -> switch (method.getName()) {
-                    case "setString", "setInt", "setLong" -> {
+                    case "setString", "setInt", "setLong", "setObject" -> {
                         params[(Integer) args[0]] = args[1];
                         yield null;
                     }
@@ -198,6 +232,22 @@ class JdbcDurableSinkTest {
             for (SessionCheckpoint cp : state.rows.values()) {
                 if ("sgw".equals(cp.role()) && cp.s11cTeid() == teid) {
                     out.add(rowMap(cp));
+                }
+            }
+        } else if (sql.contains("WHERE imsi")) {
+            String imsi = (String) p[1];
+            String role = (String) p[2];
+            for (SessionCheckpoint cp : state.rows.values()) {
+                if (cp.role().equals(role) && cp.imsiDigits().equals(imsi)) {
+                    out.add(rowMap(cp));
+                    break;
+                }
+            }
+        } else if (sql.contains("WHERE pfcp_seid")) {
+            long seid = (Long) p[1];
+            for (SessionCheckpoint cp : state.rows.values()) {
+                if ("sgw".equals(cp.role()) && cp.pfcpSeid() == seid) {
+                    out.add(rowMap(cp));
                     break;
                 }
             }
@@ -215,7 +265,8 @@ class JdbcDurableSinkTest {
                 (String) p[1], (String) p[2], (String) p[3], (String) p[4], (Integer) p[5],
                 (String) p[6], (Long) p[7], (String) p[8], (String) p[9], (String) p[10],
                 (String) p[11], (Long) p[12], (String) p[13], (Integer) p[14], (Long) p[15],
-                (String) p[16], (String) p[17], (String) p[18], (String) p[19], (Integer) p[20]);
+                (String) p[16], (String) p[17], (String) p[18], (String) p[19], (Integer) p[20],
+                (Integer) p[21]);
     }
 
     private static Map<String, Object> rowMap(SessionCheckpoint cp) {
@@ -240,6 +291,7 @@ class JdbcDurableSinkTest {
         m.put("pgw_s5c_key", cp.pgwS5cKey());
         m.put("pgwc_peer", cp.pgwcPeer());
         m.put("s5c_teid", cp.s5cTeid());
+        m.put("arp", cp.arp());
         return m;
     }
 

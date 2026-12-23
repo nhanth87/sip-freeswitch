@@ -84,12 +84,14 @@ public final class HssApp {
             record("EventMapping:DiameterRequestEvent->" + SBB_NAME);
         }
         if (faces.contains(Face.SS7)) {
-            container.registerSbbType(HlrSbb.class, () -> new HlrSbb(svc.hlr()));
+            container.registerSbbType(HlrSbb.class, () -> new HlrSbb(svc.hlr(), svc.hlrLocation()));
             record("SbbType:" + HLR_SBB_NAME);
             container.mapEventToSbb(Ss7MapEvent.Service.class, HLR_SBB_NAME);
             record("EventMapping:Ss7MapEvent.Service->" + HLR_SBB_NAME);
             container.mapEventToSbb(Ss7MapEvent.Dialog.class, HLR_SBB_NAME);
             record("EventMapping:Ss7MapEvent.Dialog->" + HLR_SBB_NAME);
+            container.mapEventToSbb(Ss7MapEvent.Error.class, HLR_SBB_NAME);
+            record("EventMapping:Ss7MapEvent.Error->" + HLR_SBB_NAME);
         }
         if (faces.contains(Face.SBI)) {
             container.registerSbbType(UdmUeauSbb.class, () -> new UdmUeauSbb(svc.ueau()));

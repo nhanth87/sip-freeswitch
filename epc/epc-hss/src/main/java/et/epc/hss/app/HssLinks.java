@@ -87,6 +87,8 @@ public final class HssLinks {
     public static final String SS7_NETWORK_APPEARANCE = "hss.ss7.network-appearance";
     public static final String SS7_INVOKE_TIMEOUT_MS = "hss.ss7.invoke-timeout-ms";
     public static final String SS7_DIALOG_IDLE_TIMEOUT_MS = "hss.ss7.dialog-idle-timeout-ms";
+    /** E.164 number of this HLR, mandatory in UpdateLocationRes/UpdateGprsLocationRes (TS 29.002 §8.1.2.3). */
+    public static final String SS7_HLR_NUMBER = "hss.ss7.hlr-number";
 
     public static final String SBI_ENABLED = "hss.sbi.enabled";
     public static final String SBI_HOST = "hss.sbi.host";
@@ -182,7 +184,8 @@ public final class HssLinks {
     /** SS7 link: M3UA over SCTP towards the VLR/SGSN side, MAP only (no CAP). */
     public record Ss7(boolean enabled, String hostIp, int hostPort, String peerIp, int peerPort,
                       int opc, int dpc, int localSsn, int remoteSsn, long routingContext,
-                      long networkAppearance, long invokeTimeoutMs, long dialogIdleTimeoutMs) {
+                      long networkAppearance, long invokeTimeoutMs, long dialogIdleTimeoutMs,
+                      String hlrNumber) {
 
         public Ss7RaConfig toRaConfig() {
             return new Ss7RaConfig()
@@ -282,7 +285,8 @@ public final class HssLinks {
                 nonNegativeLong(lookup, SS7_ROUTING_CONTEXT, 100L),
                 nonNegativeLong(lookup, SS7_NETWORK_APPEARANCE, 102L),
                 nonNegativeLong(lookup, SS7_INVOKE_TIMEOUT_MS, DEFAULT_SS7_INVOKE_TIMEOUT_MS),
-                nonNegativeLong(lookup, SS7_DIALOG_IDLE_TIMEOUT_MS, DEFAULT_SS7_DIALOG_IDLE_TIMEOUT_MS));
+                nonNegativeLong(lookup, SS7_DIALOG_IDLE_TIMEOUT_MS, DEFAULT_SS7_DIALOG_IDLE_TIMEOUT_MS),
+                hlrNumber(lookup.get(SS7_HLR_NUMBER)));
 
         Sbi sbi = new Sbi(
                 bool(lookup, SBI_ENABLED, false),
@@ -305,6 +309,22 @@ public final class HssLinks {
         }
         // TS 23.003 §2.2: home PLMN = 3-digit MCC + 2/3-digit MNC.
         return new PlmnId(value.substring(0, 3), value.substring(3));
+    }
+
+    /**
+     * HLR number: blank (= not configured; UpdateLocation is then answered with
+     * systemFailure) or 1..15 E.164 digits. Never a made-up default.
+     */
+    static String hlrNumber(String raw) {
+        String value = raw == null ? "" : raw.trim();
+        if (value.isEmpty()) {
+            return "";
+        }
+        if (value.length() > 15 || !value.chars().allMatch(c -> c >= '0' && c <= '9')) {
+            throw new IllegalArgumentException(SS7_HLR_NUMBER + "='" + value
+                    + "' is not an E.164 number (1..15 ASCII digits)");
+        }
+        return value;
     }
 
     /**

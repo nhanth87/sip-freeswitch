@@ -16,6 +16,9 @@ import com.microjainslee.ra.diameter.events.DiameterRequestEvent;
 import et.epc.api.Imsi;
 import et.epc.pcef.Cdr;
 import et.epc.pcef.ChargingId;
+import et.epc.pcef.GxPolicy;
+import et.epc.pcef.GxSession;
+import et.epc.pcef.GxSessionId;
 import et.epc.pcef.GyHandler;
 import et.epc.pcef.PcefService;
 import et.epc.pcef.PolicyDecision;
@@ -24,6 +27,7 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -60,6 +64,23 @@ public abstract class PcefSbb extends CmpBackedSbb implements SleeEventHandler {
     public static final int CHARGING_RULE_REMOVE = 1002;
     public static final int CHARGING_RULE_DEFINITION = 1003;
     public static final int CHARGING_RULE_NAME = 1005;
+    /** TS 29.212 §5.3.7 Event-Trigger, §5.3.13 Default-EPS-Bearer-QoS, §5.3.29 Session-Release-Cause. */
+    public static final int EVENT_TRIGGER = 1006;
+    public static final int DEFAULT_EPS_BEARER_QOS = 1049;
+    public static final int SESSION_RELEASE_CAUSE = 1045;
+    /** TS 29.212 §5.3.15 QoS-Information and its children (§5.3.32 ARP). */
+    public static final int QOS_INFORMATION = 1016;
+    public static final int QOS_CLASS_IDENTIFIER = 1028;
+    public static final int ALLOCATION_RETENTION_PRIORITY = 1034;
+    public static final int PRIORITY_LEVEL = 1046;
+    public static final int PRE_EMPTION_CAPABILITY = 1047;
+    public static final int PRE_EMPTION_VULNERABILITY = 1048;
+    public static final int APN_AGGREGATE_MAX_BITRATE_UL = 1041;
+    public static final int APN_AGGREGATE_MAX_BITRATE_DL = 1040;
+    /** TS 29.212 §4.5.33 :3667: RAA result when the Gx session is not found. */
+    public static final long UNKNOWN_SESSION = 5002L;
+    /** RFC 6733 §7.1.5 DIAMETER_INVALID_AVP_VALUE for a RAR body that cannot be applied. */
+    public static final long INVALID_AVP_VALUE = 5005L;
 
     private static final Logger LOG = LogManager.getLogger(PcefSbb.class);
 
@@ -122,12 +143,138 @@ public abstract class PcefSbb extends CmpBackedSbb implements SleeEventHandler {
         }
         setSessionId(req.sessionId());
         if (req.commandCode() == RAR_CMD) {
-            consumeRarRules(req, getChargingId());
-            return SendDiameterAnswer.ok(req.sessionId(), GX_APP_ID, RAR_CMD,
-                    req.hopByHopId(), req.endToEndId(), Map.of(RESULT_CODE, RESULT_SUCCESS));
+            return handleRar(req);
         }
         return SendDiameterAnswer.error(req.sessionId(), GX_APP_ID, req.commandCode(),
                 req.hopByHopId(), req.endToEndId(), APP_UNSUPPORTED);
+    }
+
+    /**
+     * Gx RAR (TS 29.212 §5.6.4) at the PCEF: resolve the Gx session the RAR belongs to, apply its
+     * PCC decision (install/remove, event triggers, default bearer QoS), then answer the RAA
+     * (§5.6.5). The RAA carries DIAMETER_SUCCESS after a valid decision, and
+     * DIAMETER_UNKNOWN_SESSION_ID when no Gx session of this node matches the Session-Id
+     * (§4.5.33 :3667 names that result for a session that is not found).
+     */
+    private SendDiameterAnswer handleRar(DiameterRequestEvent req) {
+        Optional<GxSession> found = pcef.gxSession(req.sessionId());
+        if (found.isEmpty()) {
+            // A restarted/cold node may not have the registry row; the Session-Id still carries
+            // the 3GPP-Charging-Id the PGW-C derived it from (GxSessionId).
+            found = GxSessionId.chargingId(req.sessionId())
+                    .stream().boxed().findFirst()
+                    .flatMap(id -> pcef.gxSessionByChargingId(id.longValue()));
+        }
+        if (found.isEmpty()) {
+            LOG.warn("Gx RAR for an unknown session {}: answering {} (TS 29.212 §4.5.33)",
+                    req.sessionId(), UNKNOWN_SESSION);
+            return SendDiameterAnswer.error(req.sessionId(), GX_APP_ID, RAR_CMD,
+                    req.hopByHopId(), req.endToEndId(), UNKNOWN_SESSION);
+        }
+        GxPolicy policy;
+        try {
+            policy = rarPolicy(req);
+        } catch (IllegalArgumentException bad) {
+            // RFC 6733 §7.1.5: an AVP value this node cannot process is answered, never dropped.
+            LOG.warn("Gx RAR session={} refused: {}", req.sessionId(), bad.getMessage());
+            return SendDiameterAnswer.error(req.sessionId(), GX_APP_ID, RAR_CMD,
+                    req.hopByHopId(), req.endToEndId(), INVALID_AVP_VALUE);
+        }
+        pcef.gxPolicy(req.sessionId(), policy);
+        return SendDiameterAnswer.ok(req.sessionId(), GX_APP_ID, RAR_CMD,
+                req.hopByHopId(), req.endToEndId(), Map.of(RESULT_CODE, RESULT_SUCCESS));
+    }
+
+    /**
+     * The RAR body as a {@link GxPolicy}: every Event-Trigger(1006), Charging-Rule-Install(1001)
+     * definitions' Charging-Rule-Name(1005), Charging-Rule-Remove(1002) names,
+     * Default-EPS-Bearer-QoS(1049) and Session-Release-Cause(1045).
+     */
+    static GxPolicy rarPolicy(DiameterRequestEvent req) {
+        List<DiameterAvp> avps = req.avpsStructured() == null ? List.of() : req.avpsStructured();
+        List<Long> triggers = new ArrayList<>();
+        List<String> install = new ArrayList<>();
+        List<String> remove = new ArrayList<>();
+        for (DiameterAvp top : avps) {
+            if (top == null) {
+                continue;
+            }
+            if (top.code() == EVENT_TRIGGER) {
+                triggers.add(top.asUnsigned32());
+            } else if (top.code() == CHARGING_RULE_INSTALL) {
+                for (DiameterAvp crd : children(top)) {
+                    if (crd.code() == CHARGING_RULE_DEFINITION) {
+                        String name = ruleNameOf(children(crd));
+                        if (name == null) {
+                            throw new IllegalArgumentException(
+                                    "Charging-Rule-Definition without Charging-Rule-Name");
+                        }
+                        install.add(name);
+                    }
+                }
+            } else if (top.code() == CHARGING_RULE_REMOVE) {
+                String name = ruleNameOf(children(top));
+                if (name == null) {
+                    throw new IllegalArgumentException("Charging-Rule-Remove without Charging-Rule-Name");
+                }
+                remove.add(name);
+            }
+        }
+        DiameterAvp defaultQos = top(avps, DEFAULT_EPS_BEARER_QOS);
+        DiameterAvp release = top(avps, SESSION_RELEASE_CAUSE);
+        return new GxPolicy(GxPolicy.RESULT_SUCCESS, 0L, 0L, triggers, install, remove,
+                qosOf(defaultQos, top(avps, QOS_INFORMATION)),
+                release == null ? null : (int) release.asUnsigned32());
+    }
+
+    /**
+     * Default-EPS-Bearer-QoS(1049) {QCI, ARP} plus the command-level QoS-Information APN-AMBR
+     * (TS 29.212 §5.3.48, §5.3.15), or null when the RAR authorises no default bearer QoS.
+     */
+    static et.epc.api.QosProfile qosOf(DiameterAvp defaultQos, DiameterAvp qosInformation) {
+        if (defaultQos == null) {
+            return null;
+        }
+        et.epc.api.QosProfile base = et.epc.api.QosProfile.pilotDefault();
+        int qci = base.qci();
+        int prio = base.arpPriority();
+        boolean cap = base.preemptionCapability();
+        boolean vuln = base.preemptionVulnerability();
+        for (DiameterAvp child : children(defaultQos)) {
+            if (child.code() == QOS_CLASS_IDENTIFIER) {
+                qci = (int) child.asUnsigned32();
+            } else if (child.code() == ALLOCATION_RETENTION_PRIORITY) {
+                for (DiameterAvp a : children(child)) {
+                    if (a.code() == PRIORITY_LEVEL) {
+                        prio = (int) a.asUnsigned32();
+                    } else if (a.code() == PRE_EMPTION_CAPABILITY) {
+                        cap = a.asUnsigned32() == 0L;
+                    } else if (a.code() == PRE_EMPTION_VULNERABILITY) {
+                        vuln = a.asUnsigned32() == 0L;
+                    }
+                }
+            }
+        }
+        long ul = base.apnAmbrUlBps();
+        long dl = base.apnAmbrDlBps();
+        for (DiameterAvp child : children(qosInformation)) {
+            if (child.code() == APN_AGGREGATE_MAX_BITRATE_UL) {
+                ul = child.asUnsigned32();
+            } else if (child.code() == APN_AGGREGATE_MAX_BITRATE_DL) {
+                dl = child.asUnsigned32();
+            }
+        }
+        return new et.epc.api.QosProfile(qci, prio, cap, vuln, ul, dl,
+                base.ueAmbrUlBps(), base.ueAmbrDlBps());
+    }
+
+    private static DiameterAvp top(List<DiameterAvp> avps, int code) {
+        for (DiameterAvp a : avps) {
+            if (a != null && a.code() == code) {
+                return a;
+            }
+        }
+        return null;
     }
 
     /**
@@ -136,41 +283,6 @@ public abstract class PcefSbb extends CmpBackedSbb implements SleeEventHandler {
      * carries Charging-Rule-Definition(1003)→Charging-Rule-Name(1005); remove
      * carries the rule name directly under Charging-Rule-Remove(1002).
      */
-    private void consumeRarRules(DiameterRequestEvent req, Long chargingId) {
-        List<DiameterAvp> avps = req.avpsStructured();
-        if (avps == null || avps.isEmpty() || chargingId == null) {
-            return;
-        }
-        List<String> installed = new ArrayList<>();
-        List<String> removed = new ArrayList<>();
-        for (DiameterAvp top : avps) {
-            if (top == null) {
-                continue;
-            }
-            if (top.code() == CHARGING_RULE_INSTALL) {
-                for (DiameterAvp crd : children(top)) {
-                    if (crd.code() == CHARGING_RULE_DEFINITION) {
-                        String name = ruleNameOf(children(crd));
-                        if (name != null) {
-                            installed.add(name);
-                        }
-                    }
-                }
-            } else if (top.code() == CHARGING_RULE_REMOVE) {
-                String name = ruleNameOf(children(top));
-                if (name != null) {
-                    removed.add(name);
-                }
-            }
-        }
-        if (!installed.isEmpty()) {
-            pcef.installRules(chargingId, installed);
-        }
-        if (!removed.isEmpty()) {
-            pcef.removeRules(chargingId, removed);
-        }
-    }
-
     private static List<DiameterAvp> children(DiameterAvp avp) {
         return avp.children() == null ? List.of() : avp.children();
     }

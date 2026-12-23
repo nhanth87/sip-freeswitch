@@ -116,7 +116,7 @@ public class CallSessionService {
                         fsNodeId, elisaNodeId, dialogState, ms, ms));
             }
         }
-        LOG.debug("call_session upsert fs=%s sip=%s msisdn=%s state=%s", fsUuid, sip, msisdn, state);
+        LOG.debug("call_session upsert fs={} sip={} msisdn={} state={}", fsUuid, sip, msisdn, state);
         return session;
     }
 

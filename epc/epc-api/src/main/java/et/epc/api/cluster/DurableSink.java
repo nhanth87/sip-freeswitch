@@ -21,8 +21,24 @@ public interface DurableSink {
         return Optional.empty();
     }
 
+    /** Every SGW session behind one S11-C TEID (the tunnel is per UE, TS 29.274 §5.5.2). */
+    default List<SessionCheckpoint> findAllByS11cTeid(int s11cTeid) {
+        Optional<SessionCheckpoint> one = findByS11cTeid(s11cTeid);
+        return one.isPresent() ? List.of(one.get()) : List.of();
+    }
+
     /** Postgres lookup of a PGW session by its S5-C TEID. */
     default Optional<SessionCheckpoint> findByS5cTeid(int s5cTeid) {
+        return Optional.empty();
+    }
+
+    /** Postgres lookup of any session of a UE in a role (S11 TEID reuse after a failover). */
+    default Optional<SessionCheckpoint> findByImsi(String imsiDigits, String role) {
+        return Optional.empty();
+    }
+
+    /** Postgres lookup of a session by its PFCP CP SEID (inbound PFCP report after a failover). */
+    default Optional<SessionCheckpoint> findByPfcpSeid(long pfcpSeid, String role) {
         return Optional.empty();
     }
 }

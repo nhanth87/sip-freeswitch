@@ -248,8 +248,11 @@ public class EpcConfigResource {
     @ConfigProperty(name = "epc.jdbc.url", defaultValue = EpcJdbc.DEFAULT_URL)
     String jdbcUrl;
 
-    /** Secret: surfaced on the dashboard only as a redacted placeholder, never the value. */
-    @ConfigProperty(name = "epc.hss.secret.kek-hex", defaultValue = "000102030405060708090a0b0c0d0e0f")
+    /**
+     * Secret: surfaced on the dashboard only as a redacted placeholder, never the value.
+     * W15: no default KEK in the tree (JdbcSecretStore refuses a missing/public one).
+     */
+    @ConfigProperty(name = "epc.hss.secret.kek-hex")
     String hssSecretKekHex;
 
     @ConfigProperty(name = "epc.cluster.ttl-seconds", defaultValue = "7200")
@@ -257,6 +260,12 @@ public class EpcConfigResource {
 
     @Inject
     EpcRuntime runtime;
+
+    @Inject
+    et.epc.host.admin.EpcAdminAuditService audit;
+
+    @Inject
+    et.epc.host.admin.EpcAdminActor adminActor;
 
     @GET
     @Produces(MediaType.APPLICATION_JSON)
@@ -318,7 +327,7 @@ public class EpcConfigResource {
     public Map<String, Object> put(@PathParam("key") String key, String body) {
         String raw = stripQuotes(body);
         EpcBootstrap bootstrap = runtime == null ? null : runtime.bootstrap();
-        return switch (key) {
+        Map<String, Object> result = switch (key) {
             case KEY_USAGE_MONITOR_THRESHOLD -> applyUsageMonitorThreshold(key, raw,
                     bootstrap == null ? null : bootstrap.pcrfService(), OVERRIDES);
             case KEY_UP_URR_MODE -> applyUrrMode(key, raw,
@@ -328,6 +337,16 @@ public class EpcConfigResource {
                     "error", "unknown or boot-time-only key: " + key,
                     "mutableKeys", MUTABLE_KEYS));
         };
+        // Every write is audited; a failed audit insert refuses the response.
+        auditWrite(key, result);
+        return result;
+    }
+
+    /** Audit hook: a test resource may override it; production writes to Postgres. */
+    void auditWrite(String key, Map<String, Object> result) {
+        audit.write(adminActor.actor(), "config_put", key,
+                String.valueOf(result.get("applied")).equals("true") ? "applied" : "stored",
+                Map.of("value", String.valueOf(result.get("value"))));
     }
 
     static Map<String, Object> applyUsageMonitorThreshold(String key, String raw,

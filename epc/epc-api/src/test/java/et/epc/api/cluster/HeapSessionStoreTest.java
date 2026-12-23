@@ -33,6 +33,18 @@ class HeapSessionStoreTest {
     }
 
     @Test
+    void listReturnsEveryCheckpointAndFollowsRemoval() {
+        HeapSessionStore s = new HeapSessionStore();
+        assertTrue(s.list().isEmpty(), "an empty store lists nothing");
+        s.put(cp("sgw|1", "sgw", 10));
+        s.put(cp("pgw|2", "pgw", 20));
+        assertEquals(2, s.list().size(), "both roles are listed");
+        s.remove("sgw|1");
+        assertEquals(1, s.list().size());
+        assertEquals("pgw|2", s.list().get(0).sessionId());
+    }
+
+    @Test
     void findByS11cTeidOnlyMatchesSgwRole() {
         HeapSessionStore s = new HeapSessionStore();
         s.put(cp("sgw|1", "sgw", 10));

@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+<!-- W16 call-load scenario (docs/agents/p1-load.md). The UE is already REGISTERed
+     from -p 16120 with uac_register_aka.xml: the P-CSCF binds that Contact.
+     One scenario execution = one INVITE -> 200 -> ACK -> media -> BYE -> 200 call,
+     so SIPp's SuccessfulCall(C) counts whole calls and tools/p1_stats.py can
+     compare it with the INVITE dialogs of the pcap. The callee is the real
+     answering MRF sip:1000, never a registered subscriber (that would fork the
+     INVITE back to the SIPp UAC and loop). Register once, then:
+
+       sipp -sf loadtest/sipp/p1_uac_call.xml -inf loadtest/sipp/users-aka.csv \
+            -s 1000 <pcscf>:5060 -i <ue-ip> -p 16120 -mi <ue-ip> -mp 16200 \
+            -m 1000 -r 20 -l 200 -trace_stat -stf /out/stats.csv -fd 5
+-->
+<scenario name="p1_uac_call">
+  <send retrans="500">
+    <![CDATA[
+      INVITE sip:[service]@ims.lab SIP/2.0
+      Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+      Max-Forwards: 70
+      From: <sip:[field0]@ims.lab>;tag=[pid]call[call_number]
+      To: <sip:[service]@ims.lab>
+      Call-ID: [call_id]
+      CSeq: 1 INVITE
+      Contact: <sip:[field0]@[local_ip]:[local_port]>
+      P-Preferred-Identity: <sip:[field0]@ims.lab>
+      Content-Type: application/sdp
+      Content-Length: [len]
+
+      v=0
+      o=[field0] 53655765 2353687637 IN IP[local_ip_type] [local_ip]
+      s=-
+      c=IN IP[media_ip_type] [media_ip]
+      t=0 0
+      m=audio [media_port] RTP/AVP 0 101
+      a=rtpmap:0 PCMU/8000
+      a=rtpmap:101 telephone-event/8000
+      a=fmtp:101 0-15
+      a=ptime:20
+      a=sendrecv
+    ]]>
+  </send>
+
+  <recv response="100" optional="true"/>
+  <recv response="180" optional="true"/>
+  <recv response="183" optional="true"/>
+  <recv response="200" rtd="true" rrs="true"/>
+
+  <send>
+    <![CDATA[
+      ACK [next_url] SIP/2.0
+      Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+      Max-Forwards: 70
+      From: <sip:[field0]@ims.lab>;tag=[pid]call[call_number]
+      To: <sip:[service]@ims.lab>[peer_tag_param]
+      Call-ID: [call_id]
+      [routes]
+      CSeq: 1 ACK
+      Content-Length: 0
+    ]]>
+  </send>
+
+  <!-- G.711 mu-law speech in the uplink, anchored by FreeSWITCH (RTP over GTP-U). -->
+  <nop><action><exec rtp_stream="loadtest/sipp/media/voice.ulaw,1,0"/></action></nop>
+  <pause milliseconds="3000"/>
+
+  <send retrans="500">
+    <![CDATA[
+      BYE [next_url] SIP/2.0
+      Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+      Max-Forwards: 70
+      From: <sip:[field0]@ims.lab>;tag=[pid]call[call_number]
+      To: <sip:[service]@ims.lab>[peer_tag_param]
+      Call-ID: [call_id]
+      [routes]
+      CSeq: 2 BYE
+      Content-Length: 0
+    ]]>
+  </send>
+
+  <!-- Deliberately not optional: a call that loses its BYE 200 is a failure. -->
+  <recv response="200"/>
+</scenario>

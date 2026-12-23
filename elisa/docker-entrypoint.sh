@@ -33,4 +33,10 @@ if [ -z "${JAVA_TOOL_OPTIONS:-}" ] || ! printf '%s' "${JAVA_TOOL_OPTIONS}" | gre
 fi
 
 echo "[elisa] ESL soft-fail: SF_ESL_HOST=${SF_ESL_HOST:-unset} (eslLive=false until FS up)"
+if [ "${1:-}" = java ] && [ -n "${JVM_AOT_DIR:-}" ]; then
+  . /usr/local/bin/jvm-aot.sh
+  shift
+  # shellcheck disable=SC2046
+  exec java $(jvm_aot_opts /work) $(jvm_preload_opts) $(jvm_jfr_opts) "$@"
+fi
 exec "$@"

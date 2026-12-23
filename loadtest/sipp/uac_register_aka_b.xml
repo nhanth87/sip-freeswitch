@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+<!-- IMS AKA REGISTER for the called user "bobsipp" (TS 33.203 / RFC 3310): identical to
+     uac_register_aka.xml except the [authentication] username. SIPp does not expand
+     [fieldN] inside [authentication], and the Authorization username must be the
+     registering user's own IMPI (TS 24.229 §5.4.1.2.1 step 1: the I-/S-CSCF identify
+     the private identity from it; TS 29.228 §6.1.1.1 rejects a mismatched pair), so
+     user B needs this separate file instead of A's hardcoded username. Ki/OPc are the
+     same lab values: tools/p1-e2e.sh seeds both subscribers with them. -->
+<scenario name="ims_register_aka">
+  <send retrans="500">
+    <![CDATA[
+      REGISTER sip:ims.lab SIP/2.0
+      Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+      Max-Forwards: 70
+      From: <sip:[field0]@ims.lab>;tag=[pid]reg[call_number]
+      To: <sip:[field0]@ims.lab>
+      Call-ID: [call_id]
+      CSeq: 1 REGISTER
+      Contact: <sip:[field0]@[local_ip]:[local_port]>
+      Authorization: Digest username="[field0]@ims.lab", realm="ims.lab", nonce="", uri="sip:ims.lab", response=""
+      Expires: 600
+      Content-Length: 0
+    ]]>
+  </send>
+
+  <recv response="401" auth="true"/>
+
+  <send retrans="500">
+    <![CDATA[
+      REGISTER sip:ims.lab SIP/2.0
+      Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+      Max-Forwards: 70
+      From: <sip:[field0]@ims.lab>;tag=[pid]reg[call_number]
+      To: <sip:[field0]@ims.lab>
+      Call-ID: [call_id]
+      CSeq: 2 REGISTER
+      Contact: <sip:[field0]@[local_ip]:[local_port]>
+      [authentication username=bobsipp@ims.lab aka_K=sippakalabkey001 aka_OP=sippakalabop0001 aka_AMF=80]
+      Expires: 600
+      Content-Length: 0
+    ]]>
+  </send>
+
+  <recv response="200"/>
+</scenario>

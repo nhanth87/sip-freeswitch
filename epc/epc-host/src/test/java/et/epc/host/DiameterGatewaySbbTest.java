@@ -244,23 +244,29 @@ class DiameterGatewaySbbTest {
     }
 
     @Test
-    void rxAarRoutesToPcrf() throws Exception {
+    void rxAarWithoutIpCanSessionReturns5065() throws Exception {
         PcrfService service = PcrfService.withHeapPolicy();
         PcrfSbb.$Concrete pcrfSbb = new PcrfSbb.$Concrete(service);
         PcrfPort pcrfPort = pcrfSbb::handle;
         DiameterGatewaySbb.$Concrete gated = new DiameterGatewaySbb.$Concrete(null, null);
         gated.withPcrf(pcrfPort);
         inject(gated, "diameterRa", recordingPort);
-        gated.onEvent(req(DiameterGatewaySbb.RX, RxHandler.AA_CMD, Map.of(
-                RxHandler.FRAMED_IP_ADDRESS, "10.0.0.5",
-                RxHandler.MEDIA_TYPE, "audio",
-                RxHandler.AF_APPLICATION_IDENTIFIER, "volte")), null);
+        gated.onEvent(new DiameterRequestEvent("sess-1", DiameterGatewaySbb.RX, RxHandler.AA_CMD,
+                9L, 10L, "pcscf.ims.lab", "ims.lab", "pcrf.epc.lab", "epc.lab", Map.of(),
+                java.util.List.of(
+                        com.microjainslee.ra.diameter.avp.DiameterAvp.u32(258, DiameterGatewaySbb.RX),
+                        com.microjainslee.ra.diameter.avp.DiameterAvp.enum32(277, 1L),
+                        com.microjainslee.ra.diameter.avp.DiameterAvp.octets(
+                                RxHandler.FRAMED_IP_ADDRESS, 0L, new byte[]{10, 0, 0, 5}, true))), null);
         SendDiameterAnswer ans = last();
         assertEquals(DiameterGatewaySbb.RX, ans.applicationId());
         assertEquals(RxHandler.AA_CMD, ans.commandCode());
-        assertEquals(2001L, ans.resultCode());
-        assertEquals(GxHandler.RESULT_SUCCESS, ans.avps().get(RxHandler.RESULT_CODE));
-        assertEquals("volte", ans.avps().get(RxHandler.AF_APPLICATION_IDENTIFIER));
+        // TS 29.214 §4.4.1: binding failure is Experimental-Result 5065,
+        // not a successful flat response that echoes AF-Application-Identifier.
+        com.microjainslee.ra.diameter.avp.DiameterAvp experimental = typed(ans, 297);
+        assertEquals(5065L, experimental.children().stream()
+                .filter(a -> a.code() == 298).findFirst().orElseThrow().asUnsigned32());
+        assertTrue(ans.avps().isEmpty());
     }
 
     @Test

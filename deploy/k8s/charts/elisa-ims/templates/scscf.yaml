@@ -51,8 +51,29 @@ spec:
         {{- include "elisa.labels" . | nindent 8 }}
     spec:
       terminationGracePeriodSeconds: 20
+      volumes:
+        - name: fs-esl-conf
+          emptyDir: {}
+        - name: fs-conf
+          configMap:
+            name: {{ $fs.configMap }}
       initContainers:
         {{- include "elisa.waitDeps" (dict "root" . "names" "") | nindent 8 }}
+        # W15: render the ESL password from the environment into the config tree —
+        # no password lives in the repo (deploy/k8s/lab.sh generates the secret).
+        - name: fs-esl-render
+          image: {{ $fs.image }}
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "/fs-boot/fs-render.sh"]
+          env:
+            - name: SF_ESL_PASSWORD
+              valueFrom: {secretKeyRef: {name: {{ .Values.labSecret }}, key: esl-password}}
+          volumeMounts:
+            - {name: fs-conf, mountPath: /fs-boot/fs-render.sh, subPath: fs-render.sh}
+            - {name: fs-conf, mountPath: /fs-overlays/event_socket.conf.xml, subPath: event_socket.conf.xml}
+            - {name: fs-conf, mountPath: /fs-overlays/acl.conf.xml, subPath: acl.conf.xml}
+            - {name: fs-conf, mountPath: /fs-overlays/xml_curl.conf.xml, subPath: xml_curl.conf.xml}
+            - {name: fs-esl-conf, mountPath: /fs-out}
       containers:
         - name: scscf
           image: {{ include "elisa.image" . }}
@@ -88,18 +109,12 @@ spec:
             requests: {cpu: 50m, memory: 96Mi}
             limits: {memory: 512Mi}
           volumeMounts:
-            {{- range $file, $dest := dict
-                  "event_socket.conf.xml" "autoload_configs/event_socket.conf.xml"
-                  "acl.conf.xml" "autoload_configs/acl.conf.xml"
-                  "xml_curl.conf.xml" "autoload_configs/xml_curl.conf.xml"
-                  "external.xml" "sip_profiles/external.xml" }}
-            - {name: fs-conf, mountPath: /etc/freeswitch/{{ $dest }}, subPath: {{ $file }}, readOnly: true}
-            {{- end }}
+            # W15: rendered autoload_configs (vanilla + overlays + ESL password) and
+            # .fs_cli_conf for the fs_cli readiness probe above.
+            - {name: fs-esl-conf, mountPath: /etc/freeswitch/autoload_configs}
+            - {name: fs-esl-conf, mountPath: /root}
+            - {name: fs-conf, mountPath: /etc/freeswitch/sip_profiles/external.xml, subPath: external.xml, readOnly: true}
             # Vanilla internal also binds :5060 / steals the port — off (docs/freeswitch/conf.md).
             {{- range $p := list "internal.xml" "internal-ipv6.xml" "external-ipv6.xml" }}
             - {name: fs-conf, mountPath: /etc/freeswitch/sip_profiles/{{ $p }}, subPath: disabled.xml, readOnly: true}
             {{- end }}
-      volumes:
-        - name: fs-conf
-          configMap:
-            name: {{ $fs.configMap }}

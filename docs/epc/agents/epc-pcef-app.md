@@ -21,15 +21,17 @@ identical to how `epc-hss`/`epc-pgwc` delegate Gx/Rx to `epc-pcrf`.
 |------|------|
 | `app/PcefApp.java` | micro-jainslee app bootstrap: registers `PcefSbb` and maps `DiameterRequestEvent` (real `ra-diameter` class) to it. `wired()` records the bindings for tests. |
 | `app/PcefMain.java` | embedded main (`MicroSleeContainer` + `PcefApp` + heap `PcefService`). R&D mode — no transport. |
-| `sbbs/PcefSbb.java` | SBB owning the decision flow. Business surface: `openSession`/`authorize`/`reportUsage`/`close` (delegate to `PcefService`). Gx rail: `handle(DiameterRequestEvent)` acknowledges the only PCRF-initiated Gx request, the RAR (258), with a successful RAA; non-Gx is ignored. |
+| `sbbs/PcefSbb.java` | SBB owning the decision flow. Business surface: `openSession`/`authorize`/`reportUsage`/`close` (delegate to `PcefService`). Gx rail: `handle(DiameterRequestEvent)` resolves the Gx session of an inbound RAR (258), applies its PCC decision (rule install/remove, Event-Triggers, default bearer QoS, Session-Release-Cause) and answers the RAA; an unknown Session-Id is answered with DIAMETER_UNKNOWN_SESSION_ID (TS 29.212 §4.5.33). Non-Gx is ignored. |
 | `test/.../app/PcefAppTest.java` | asserts the SBB type + `DiameterRequestEvent` mapping are registered. |
-| `test/.../sbbs/PcefSbbTest.java` | unit-test the decision flow directly (no container) — `openSession`/`authorize`/`reportUsage`/`close`, RAR→RAA, unknown-Gx→error, non-Gx→ignored. |
+| `test/.../sbbs/PcefSbbTest.java` | unit-test the decision flow directly (no container) — `openSession`/`authorize`/`reportUsage`/`close`, RAR→RAA on a known and on an unknown Gx session, the decision reaching the bearer listener, unknown-Gx→error, non-Gx→ignored. |
 
 ## Gx model (why a request map exists at all)
 
 In Gx (TS 29.212) the **PCEF is the Diameter client** (CCR initiator). The only
 Diameter *request* a PCRF sends to a PCEF is the server-initiated
-**Re-Auth-Request (RAR)**; the standalone SBB acknowledges it with `DIAMETER_SUCCESS`.
+**Re-Auth-Request (RAR)**; the SBB applies the RAR's decision to the Gx session of
+its Session-Id and acknowledges it with `DIAMETER_SUCCESS`, or answers
+`DIAMETER_UNKNOWN_SESSION_ID` when this node holds no such session.
 Business decisions still come from `PcefService` (static fallback by APN, or the
 injected `PcrfClient` when `pcrfLive`).
 

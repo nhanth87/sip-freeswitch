@@ -65,7 +65,7 @@ public class HomeEslRemapService {
         }
         Optional<FsPairRegistry.EslTarget> home = pairs.targetForHome(homeElisaNodeId, homeFsNodeId);
         if (home.isEmpty()) {
-            LOG.warn("R9 home FS unknown fsNode=%s — not rebinding", homeFsNodeId);
+            LOG.warn("R9 home FS unknown fsNode={} — not rebinding", homeFsNodeId);
             return Outcome.SKIPPED_UNKNOWN_FS;
         }
         FsPairRegistry.EslTarget target = home.get();
@@ -75,7 +75,7 @@ public class HomeEslRemapService {
         if (primaryIsHome) {
             pinnedHomeFsNodeId = null;
             if (homeFsNodeId.equals(bridge.activeFsNodeId()) && !bridge.live()) {
-                LOG.warn("R9 home FS ESL down fsNode=%s eslLive=false — media stays home",
+                LOG.warn("R9 home FS ESL down fsNode={} eslLive=false — media stays home",
                         homeFsNodeId);
                 return Outcome.HOME_DOWN;
             }
@@ -84,22 +84,22 @@ public class HomeEslRemapService {
         pinnedHomeFsNodeId = homeFsNodeId;
         if (homeFsNodeId.equals(bridge.activeFsNodeId())) {
             if (!bridge.live() && !bridge.probeLive()) {
-                LOG.warn("R9 home FS ESL down fsNode=%s eslLive=false — not moving RTP",
+                LOG.warn("R9 home FS ESL down fsNode={} eslLive=false — not moving RTP",
                         homeFsNodeId);
                 return Outcome.HOME_DOWN;
             }
             return Outcome.ALREADY_ON_HOME;
         }
-        LOG.info("R9 ESL remap to home FS fsNode=%s %s:%d",
+        LOG.info("R9 ESL remap to home FS fsNode={} {}:{}",
                 target.fsNodeId(), target.host(), target.port());
         try {
             bridge.rebind(target);
         } catch (RuntimeException ex) {
-            LOG.warn("R9 ESL remap failed fsNode=%s eslLive=false", homeFsNodeId, ex);
+            LOG.warn("R9 ESL remap failed fsNode={} eslLive=false", homeFsNodeId, ex);
             return Outcome.HOME_DOWN;
         }
         if (!bridge.live()) {
-            LOG.warn("R9 home FS ESL down fsNode=%s %s:%d eslLive=false — not moving RTP",
+            LOG.warn("R9 home FS ESL down fsNode={} {}:{} eslLive=false — not moving RTP",
                     target.fsNodeId(), target.host(), target.port());
             return Outcome.HOME_DOWN;
         }

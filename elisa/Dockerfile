@@ -18,6 +18,7 @@ WORKDIR /work
 
 COPY target/quarkus-app/ /work/
 COPY docker-entrypoint.sh /docker-entrypoint-elisa.sh
+COPY jvm-aot.sh /usr/local/bin/jvm-aot.sh
 RUN chmod +x /docker-entrypoint-elisa.sh
 
 ENV SF_HTML_DIR=/html
@@ -25,7 +26,8 @@ ENV SF_HTML_DIR=/html
 
 EXPOSE 8088 5060/udp 5060/tcp
 
-HEALTHCHECK --interval=10s --timeout=5s --start-period=90s --retries=8 \
+# Budget widened turn 7 (2026-12-19): see epc-host/Dockerfile (cold JVM > 90s+8x10s).
+HEALTHCHECK --interval=10s --timeout=5s --start-period=240s --retries=20 \
   CMD curl -fsS http://127.0.0.1:8088/q/health || exit 1
 
 # Quarkus maps SF_HTML_DIR via application.properties — avoid exec-form ${VAR} (not expanded).

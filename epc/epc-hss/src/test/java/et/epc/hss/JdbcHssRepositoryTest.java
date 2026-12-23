@@ -57,6 +57,15 @@ class JdbcHssRepositoryTest {
         assertFalse(writeCols.contains("amf_enc"));
     }
 
+    @Test
+    void setEnabledIsAParameterizedDurableUpdate() {
+        assertTrue(JdbcHssRepository.SET_ENABLED.contains("SET enabled = ?"),
+                JdbcHssRepository.SET_ENABLED);
+        assertTrue(JdbcHssRepository.SET_ENABLED.contains("WHERE imsi = ?"),
+                JdbcHssRepository.SET_ENABLED);
+        assertFalse(JdbcHssRepository.SET_ENABLED.contains("'"), "no value is concatenated");
+    }
+
     private static Set<String> csvColumns(String csv) {
         Set<String> cols = new HashSet<>();
         for (String c : csv.split(",")) {

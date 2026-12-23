@@ -18,16 +18,17 @@
 x-elisa-db: &elisa-db
   SF_JDBC_URL: jdbc:postgresql://postgres:5432/elisa
   SF_DB_USER: elisa
-  SF_DB_PASSWORD: elisa
+  # W15: generated secrets — tools/gen-lab-secrets.sh writes the git-ignored .env that
+  # docker compose reads automatically; a missing value stops the node at start.
+  SF_DB_PASSWORD: ${SF_DB_PASSWORD:?run tools/gen-lab-secrets.sh}
+  SF_ADMIN_API_KEY: ${SF_ADMIN_API_KEY:?run tools/gen-lab-secrets.sh}
+  SF_ADMIN_SESSION_HMAC_SECRET: ${SF_ADMIN_SESSION_HMAC_SECRET:?run tools/gen-lab-secrets.sh}
+  SF_ADMIN_BOOTSTRAP_PASSWORD: ${SF_ADMIN_BOOTSTRAP_PASSWORD:?run tools/gen-lab-secrets.sh}
+  SF_IMS_SECRET_KEK_HEX: ${SF_IMS_SECRET_KEK_HEX:?run tools/gen-lab-secrets.sh}
   SF_HTML_DIR: /html
-  SF_ADMIN_DEV_LOGIN: "true"
   # Docker + Netty: 0.0.0.0 must be IPv4 or nginx Gm VIP hits a silent IPv6-only :5060
   JAVA_TOOL_OPTIONS: "-Djava.net.preferIPv4Stack=true"
-  # Packaged Quarkus defaults to profile=prod — lab secrets required (fail-closed otherwise)
-  SF_ADMIN_API_KEY: sf-admin
-  SF_ADMIN_SESSION_HMAC_SECRET: change-me-sf-lab
-  SF_ADMIN_BOOTSTRAP_PASSWORD: admin
-  SF_FS_CONF_DIR: /html
+  SF_FS_CONF_DIR: /fs-conf
   # Empty ${VAR:} interpolations fail SmallRye; unused URI is not a product BGCF
   SF_IMS_BGCF_URI: sip:unused-bgcf.lab:5060
 
@@ -37,7 +38,7 @@ x-elisa-media: &elisa-media
   SF_MEDIA_ICE_REQUIRED: "true"
   SF_MEDIA_TURN_URI: turn:coturn:3478
   SF_MEDIA_TURN_USERNAME: elisa
-  SF_MEDIA_TURN_CREDENTIAL: elisaturn
+  SF_MEDIA_TURN_CREDENTIAL: ${SF_MEDIA_TURN_CREDENTIAL:?run tools/gen-lab-secrets.sh}
   SF_MEDIA_STUN_URI: stun:coturn:3478
   SIP_RA_ICE_ENABLED: "true"
   SIP_RA_STUN_SERVER: coturn
@@ -45,15 +46,29 @@ x-elisa-media: &elisa-media
 
 x-elisa-esl: &elisa-esl
   SF_ESL_PORT: "8021"
-  SF_ESL_PASSWORD: ClueCon
+  # W15: rendered into FreeSWITCH by the fs-esl-render service of the same stack.
+  SF_ESL_PASSWORD: ${SF_ESL_PASSWORD:?run tools/gen-lab-secrets.sh}
+
+# W15: EPC datastore + AuC secrets, generated into the git-ignored .env
+# (tools/gen-lab-secrets.sh); the KEK is refused at start when missing or public
+# (epc-hss JdbcSecretStore).
+x-epc-secrets: &epc-secrets
+  EPC_DB_PASSWORD: ${EPC_DB_PASSWORD:?run tools/gen-lab-secrets.sh}
+  EPC_KEK_HEX: ${EPC_KEK_HEX:?run tools/gen-lab-secrets.sh}
 
 services:
-  # Remap FS-1 xml_curl → scscf (combined elisa is scaled to 0 in split mode)
-  freeswitch:
+  # Remap FS-1 xml_curl → scscf (combined elisa is scaled to 0 in split mode): same
+  # render target as the base lab, scscf flavour of the overlay.
+  fs-esl-render:
     volumes:
-      - ./freeswitch/conf/autoload_configs/event_socket.conf.xml:/etc/freeswitch/autoload_configs/event_socket.conf.xml:ro
-      - ./freeswitch/conf/autoload_configs/acl.conf.xml:/etc/freeswitch/autoload_configs/acl.conf.xml:ro
-      - ./freeswitch/conf/autoload_configs/xml_curl.scscf.conf.xml:/etc/freeswitch/autoload_configs/xml_curl.conf.xml:ro
+      - ./freeswitch/conf/autoload_configs/xml_curl.scscf.conf.xml:/fs-overlays/xml_curl.conf.xml:ro
+  freeswitch:
+    depends_on:
+      fs-esl-render:
+        condition: service_completed_successfully
+    volumes:
+      - fs-esl-conf:/etc/freeswitch/autoload_configs:ro
+      - fs-esl-conf:/root
       - ./freeswitch/conf/sip_profiles/external.xml:/etc/freeswitch/sip_profiles/external.xml:ro
       # Vanilla internal also binds :5060 — whichever profile starts first wins; internal has auth-calls
       # (407 to the S-CSCF) and a STUN ext-ip. Elisa trunks only on external (docs/freeswitch/conf.md).
@@ -70,7 +85,7 @@ services:
       SF_CLUSTER_NODE_ID: elisa-pcscf-1
       SF_CLUSTER_ISPN_MODE: LOCAL
       SF_IMS_ISC_AS: sip:unused-isc.lab:5060
-    volumes: [./app/html:/html:ro]
+    volumes: [./app/html:/html:ro, ./freeswitch/conf:/fs-conf]
     expose: ["8088", "5060"]
     depends_on:
       postgres:
@@ -91,8 +106,9 @@ services:
       SF_IMS_CX_PEER_HOST: hss
       SF_IMS_CX_PEER_PORT: "3868"
       SF_IMS_CX_ORIGIN: icscf.ims.lab
+      SF_IMS_SCSCF_PEER_URI: sip:scscf-2:5060
       SF_IMS_CX_DEST_HOST: hss.ims.lab
-    volumes: [./app/html:/html:ro]
+    volumes: [./app/html:/html:ro, ./freeswitch/conf:/fs-conf]
     expose: ["8088", "5060"]
     depends_on:
       postgres:
@@ -114,7 +130,8 @@ services:
       SF_CLUSTER_ISPN_NAME: elisa-cluster
       SF_IMS_ISC_AS: sip:1000@freeswitch:5060
       SF_IMS_HSS: "true"
-    volumes: [./app/html:/html:ro]
+      SF_IMS_HSS_MODE: embedded  # HSS-lite of this lab; the product talks Cx to epc-hss
+    volumes: [./app/html:/html:ro, ./freeswitch/conf:/fs-conf]
     expose: ["8088", "5060"]
     depends_on:
       postgres:
@@ -141,7 +158,8 @@ services:
       SF_IMS_SCSCF_URI: sip:scscf-2:5060
       SF_IMS_ISC_AS: sip:1000@freeswitch-2:5060
       SF_IMS_HSS: "true"
-    volumes: [./app/html:/html:ro]
+      SF_IMS_HSS_MODE: embedded  # HSS-lite of this lab; the product talks Cx to epc-hss
+    volumes: [./app/html:/html:ro, ./freeswitch/conf:/fs-conf]
     expose: ["8088", "5060"]
     depends_on:
       postgres:
@@ -154,16 +172,32 @@ services:
         condition: service_started
     networks: [sf-net]
 
+  # W15: render service for the N–N second FS pair — same pattern as fs-esl-render.
+  fs-esl-render-2:
+    profiles: ["services", "nn"]
+    image: safarov/freeswitch:latest
+    entrypoint: ["/bin/sh", "/fs-boot/fs-render.sh"]
+    command: []
+    environment:
+      SF_ESL_PASSWORD: ${SF_ESL_PASSWORD:?run tools/gen-lab-secrets.sh}
+    volumes:
+      - ./freeswitch/docker/fs-render.sh:/fs-boot/fs-render.sh:ro
+      - ./freeswitch/conf/autoload_configs/event_socket.conf.xml:/fs-overlays/event_socket.conf.xml:ro
+      - ./freeswitch/conf/autoload_configs/acl.conf.xml:/fs-overlays/acl.conf.xml:ro
+      - ./freeswitch/conf/autoload_configs/xml_curl.scscf-2.conf.xml:/fs-overlays/xml_curl.conf.xml:ro
+      - fs-esl-conf-2:/fs-out
+
   freeswitch-2:
     profiles: ["services", "nn"]
     image: safarov/freeswitch:latest
     depends_on:
       coturn:
         condition: service_started
+      fs-esl-render-2:
+        condition: service_completed_successfully
     volumes:
-      - ./freeswitch/conf/autoload_configs/event_socket.conf.xml:/etc/freeswitch/autoload_configs/event_socket.conf.xml:ro
-      - ./freeswitch/conf/autoload_configs/acl.conf.xml:/etc/freeswitch/autoload_configs/acl.conf.xml:ro
-      - ./freeswitch/conf/autoload_configs/xml_curl.scscf-2.conf.xml:/etc/freeswitch/autoload_configs/xml_curl.conf.xml:ro
+      - fs-esl-conf-2:/etc/freeswitch/autoload_configs:ro
+      - fs-esl-conf-2:/root
       - ./freeswitch/conf/sip_profiles/external.xml:/etc/freeswitch/sip_profiles/external.xml:ro
       # Vanilla internal also binds :5060 — whichever profile starts first wins; internal has auth-calls
       # (407 to the S-CSCF) and a STUN ext-ip. Elisa trunks only on external (docs/freeswitch/conf.md).
@@ -189,7 +223,7 @@ services:
       SF_CLUSTER_NODE_ID: elisa-hss-1
       SF_CLUSTER_ISPN_MODE: LOCAL
       SF_IMS_ISC_AS: sip:unused-isc.lab:5060
-    volumes: [./app/html:/html:ro]
+    volumes: [./app/html:/html:ro, ./freeswitch/conf:/fs-conf]
     expose: ["8088", "3868"]
     depends_on:
       postgres:
@@ -233,13 +267,15 @@ services:
   # ── EPC plane (profile epc). Dedicated postgres-epc — never the Elisa DB.
   # One epc-host image × roles. SGW-C 1:1 SGW-U via PFCP (same idea as S-CSCF↔FS).
   #   docker compose -f docker-compose.yml -f docker-compose.services.yml --profile epc up -d
+  # W15: generated DB password + KEK (tools/gen-lab-secrets.sh, git-ignored .env);
+  # the KEK is refused at start when missing or the public test default (JdbcSecretStore).
   postgres-epc:
     profiles: ["epc"]
     image: postgres:16
     environment:
       POSTGRES_DB: epc
       POSTGRES_USER: epc
-      POSTGRES_PASSWORD: epc
+      POSTGRES_PASSWORD: ${EPC_DB_PASSWORD:?run tools/gen-lab-secrets.sh}
     volumes: [epc-postgres:/var/lib/postgresql/data]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U epc -d epc"]
@@ -256,6 +292,7 @@ services:
       dockerfile: epc-host/Dockerfile
     env_file: [./deploy/epc/roles/hss.env]
     environment:
+      <<: *epc-secrets
       EPC_JDBC_URL: jdbc:postgresql://postgres-epc:5432/epc
       # P1 MME peer-trust drawbridge (Open5GS #4337); neutral off default.
       EPC_HSS_MME_ALLOWLIST_ENABLED: "false"
@@ -274,6 +311,7 @@ services:
       dockerfile: epc-host/Dockerfile
     env_file: [./deploy/epc/roles/sgwc.env]
     environment:
+      <<: *epc-secrets
       EPC_JDBC_URL: jdbc:postgresql://postgres-epc:5432/epc
       # P1 split S5-C wire (SGW-C -> PGW-C GTPv2-C). Off = lab in-process.
       EPC_S5C_WIRE: "false"
@@ -295,6 +333,7 @@ services:
       dockerfile: epc-host/Dockerfile
     env_file: [./deploy/epc/roles/pgwc.env]
     environment:
+      <<: *epc-secrets
       EPC_JDBC_URL: jdbc:postgresql://postgres-epc:5432/epc
       # P1 split S5-C listener side (PGW-C). Off = lab in-process.
       EPC_S5C_WIRE: "false"
@@ -330,6 +369,7 @@ services:
       dockerfile: epc-host/Dockerfile
     env_file: [./deploy/epc/roles/sgwc-2.env]
     environment:
+      <<: *epc-secrets
       EPC_JDBC_URL: jdbc:postgresql://postgres-epc:5432/epc
       JAVA_TOOL_OPTIONS: "-Djava.net.preferIPv4Stack=true"
     expose: ["8099", "2123"]
@@ -354,6 +394,7 @@ services:
       dockerfile: epc-host/Dockerfile
     env_file: [./deploy/epc/roles/pcrf.env]
     environment:
+      <<: *epc-secrets
       EPC_JDBC_URL: jdbc:postgresql://postgres-epc:5432/epc
       JAVA_TOOL_OPTIONS: "-Djava.net.preferIPv4Stack=true"
     expose: ["8099", "3868"]
@@ -369,6 +410,7 @@ services:
       dockerfile: epc-host/Dockerfile
     env_file: [./deploy/epc/roles/pcef.env]
     environment:
+      <<: *epc-secrets
       EPC_JDBC_URL: jdbc:postgresql://postgres-epc:5432/epc
       # P1 online charging to OCS over Gy; off = CDR offline only.
       EPC_PCEF_OCS_ENABLED: "false"
@@ -386,6 +428,7 @@ services:
       dockerfile: epc-host/Dockerfile
     env_file: [./deploy/epc/roles/up-linux.env]
     environment:
+      <<: *epc-secrets
       EPC_JDBC_URL: jdbc:postgresql://postgres-epc:5432/epc
       # P1 UP dataplane (GTP-U QER/URR); neutral defaults.
       EPC_UP_QER_ENABLED: "false"
@@ -466,3 +509,4 @@ services:
 
 volumes:
   epc-postgres: {}
+  fs-esl-conf-2: {}

@@ -24,7 +24,66 @@ public interface HssRepository {
 
     void setPurged(Imsi imsi, boolean purged);
 
+    /** Suspend/resume: flip the enabled flag on the subscriber row. */
+    void setEnabled(Imsi imsi, boolean enabled);
+
     void setImsScscf(Imsi imsi, String uri);
+
+    /**
+     * The S-CSCF name stored for a subscriber (TS 29.228 §6.3.1 step 5) together with the
+     * Diameter route of the S-CSCF that sent the request: Origin-Host (the Diameter client
+     * address compared in §8.1.1) and Origin-Realm (Destination-Host/Realm of RTR/PPR,
+     * RFC 6733 §6.1.3).
+     */
+    record ScscfRoute(String name, String originHost, String originRealm) {
+
+        public ScscfRoute {
+            name = blankToNull(name);
+            originHost = blankToNull(originHost);
+            originRealm = blankToNull(originRealm);
+        }
+
+        private static String blankToNull(String v) {
+            return v == null || v.isBlank() ? null : v.trim();
+        }
+
+        /** Destination-Host for RTR/PPR: the Origin-Host used on the Cx dialogue. */
+        public String destinationHost() {
+            return originHost;
+        }
+
+        /** Destination-Realm for RTR/PPR: the Origin-Realm used on the Cx dialogue. */
+        public String destinationRealm() {
+            return originRealm;
+        }
+    }
+
+    /**
+     * Persist the S-CSCF name received in a MAR and the Origin-Host/Realm route of that
+     * S-CSCF (TS 29.228 §6.3.1 step 5, §8.1.1). Implementations that can store the route
+     * override this; the default keeps the name only.
+     */
+    default void setScscfRoute(Imsi imsi, ScscfRoute route) {
+        if (route != null && route.name() != null) {
+            setImsScscf(imsi, route.name());
+        }
+    }
+
+    /** Stored S-CSCF name + Diameter route, or empty when no S-CSCF is assigned. */
+    default java.util.Optional<ScscfRoute> scscfRoute(Imsi imsi) {
+        String name = locateScscf(imsi);
+        return name == null || name.isBlank() ? java.util.Optional.empty()
+                : java.util.Optional.of(new ScscfRoute(name, null, null));
+    }
+
+    /**
+     * TS 33.102 §6.3.5 step 5: after a verified AUTS the HE counter is set to SQN_MS
+     * (an assignment, not a maximum). The default is the historical monotonic adoption;
+     * durable repositories override it with the exact assignment.
+     */
+    default void resetSqn(Imsi imsi, long sqn) {
+        forceSqn(imsi, sqn);
+    }
 
     /** IMS identity lookup for Cx. Identity is normalized by the implementation. */
     Optional<SubscriberRecord> findByImpi(String impi);

@@ -3,19 +3,16 @@ package et.epc.up.linux;
 import java.util.Map;
 
 /**
- * Samples cumulative per-URR byte counters from the kernel dataplane
- * (nftables set counters today). The {@link UrrPoller} derives deltas between
- * successive samples and feeds them into the {@link LinuxUrrRegistry}. Runs off
- * the hot path only — never on packet forwarding, and the JVM never opens a
- * GTP-U socket.
+ * Samples cumulative per-URR byte counters from the user-plane dataplane (the epc-upd STATS
+ * reply today), per direction. {@link UrrPoller} derives deltas between successive samples and
+ * feeds them into {@link LinuxUrrRegistry}. Runs off the forwarding path only.
  */
 @FunctionalInterface
 public interface UrrCounterSampler {
 
     /**
-     * Cumulative byte counters keyed by urrId. Implementations return an
-     * empty map on sampler failure (soft-fail) and omit UE elements that do
-     * not map to a registered URR.
+     * Cumulative byte counters keyed by {@link UrrKey}. Samplers omit URRs that are not
+     * registered; a sampler failure is thrown, never hidden as an empty sample.
      */
-    Map<String, Long> sample();
+    Map<UrrKey, UrrSample> sample();
 }

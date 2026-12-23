@@ -3,9 +3,13 @@ package et.elisa.sbbs;
 import com.microjainslee.api.ActivityContextInterface;
 import com.microjainslee.api.RaCommandPort;
 import com.microjainslee.api.Sbb;
+import com.microjainslee.api.SbbContext;
 import com.microjainslee.api.SleeEvent;
 import com.microjainslee.api.SleeEventHandler;
+import com.microjainslee.api.annotations.InitialEventSelect;
 import com.microjainslee.api.annotations.InjectRa;
+import com.microjainslee.core.ies.InitialEventSelectCondition;
+import com.microjainslee.core.ies.InitialEventSelectResult;
 import com.microjainslee.ra.sipservlet.command.SelectIceCandidate;
 import com.microjainslee.ra.sipservlet.events.IceCandidateEvent;
 import com.microjainslee.ra.sipservlet.events.IceCompletedEvent;
@@ -26,6 +30,9 @@ public final class IceNegotiationSbb implements Sbb, SleeEventHandler {
 
     private final boolean preferRelay;
 
+    /** Frees the entity when ICE is over (§6.3). */
+    private final SbbEntityLifecycle lifecycle = new SbbEntityLifecycle();
+
     @InjectRa(name = "sip-servlet-ra")
     private volatile RaCommandPort sipRa;
 
@@ -35,6 +42,35 @@ public final class IceNegotiationSbb implements Sbb, SleeEventHandler {
 
     public IceNegotiationSbb(boolean preferRelay) {
         this.preferRelay = preferRelay;
+    }
+
+    @Override
+    public void setSbbContext(SbbContext ctx) {
+        lifecycle.bind(ctx);
+    }
+
+    @Override
+    public void unsetSbbContext() {
+        lifecycle.unbind();
+    }
+
+    /**
+     * One ICE session per call: the convergence key is the Call-ID every ICE event carries.
+     * The candidate event starts the session; the completed/failed event ends it, so it is
+     * non-initial and the entity is removed after it.
+     */
+    @InitialEventSelect(name = "ice-call")
+    public InitialEventSelectResult selectInitialEvent(InitialEventSelectCondition c) {
+        String sbb = "IceNegotiationSbb";
+        return switch (c.getEvent()) {
+            case IceCandidateEvent e -> SbbConvergence.initial(
+                    SbbConvergence.key(sbb, SbbConvergence.SIP, e.callId()));
+            case IceCompletedEvent e -> SbbConvergence.continuing(
+                    SbbConvergence.key(sbb, SbbConvergence.SIP, e.callId()));
+            case IceFailedEvent e -> SbbConvergence.continuing(
+                    SbbConvergence.key(sbb, SbbConvergence.SIP, e.callId()));
+            default -> SbbConvergence.drop();
+        };
     }
 
     @Override
@@ -62,6 +98,9 @@ public final class IceNegotiationSbb implements Sbb, SleeEventHandler {
             case IceFailedEvent e -> LOG.warn("[ICE] failed callId={} reason={}", e.callId(), e.reason());
             default -> {
             }
+        }
+        if (event instanceof IceCompletedEvent || event instanceof IceFailedEvent) {
+            lifecycle.remove();
         }
     }
 
