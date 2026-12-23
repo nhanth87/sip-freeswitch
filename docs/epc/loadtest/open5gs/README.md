@@ -38,6 +38,29 @@ config keys), `configs/freeDiameter/mme.conf.in` (`ConnectPeer` = dial-out to HS
 `mme:3868`. Either direction lands a CER→CEA, so `LinkStatusBoard` shows
 `isPeerReady()` (CEA) — never a raw listen socket.
 
+## Create the MME lab certificate (once per machine)
+
+The private key is **not in the repo**. freeDiameter in the MME refuses to start without a certificate whose CN is its
+Identity (`mme.epc.lab`), so create one locally before the first start:
+
+```bash
+epc/loadtest/open5gs/gen-lab-certs.sh            # creates it if missing
+epc/loadtest/open5gs/gen-lab-certs.sh --force    # replaces it
+```
+
+It writes `mme.key`, `mme.crt` and `ca.crt` to `epc/loadtest/open5gs/config/tls/` (git-ignored, self-signed, 825 days).
+By hand, the same thing is:
+
+```bash
+cd epc/loadtest/open5gs && mkdir -p config/tls && cd config/tls
+openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 825 -subj "/CN=mme.epc.lab" \
+  -addext "subjectAltName=DNS:mme.epc.lab" -keyout mme.key -out mme.crt
+cp mme.crt ca.crt && chmod 600 mme.key
+```
+
+Lab use only: the S6a link itself runs without TLS. Never commit a key, and never reuse the one that was in the git
+history before 2026-12-18.
+
 ## Bring-up order
 
 ```bash

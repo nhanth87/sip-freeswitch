@@ -30,3 +30,14 @@ Ingress design: [`docs/agents/nginx-ingress.md`](docs/agents/nginx-ingress.md). 
 # EPC control-plane lab (dedicated postgres-epc; not the Elisa DB)
 docker compose -f docker-compose.yml -f docker-compose.services.yml --profile epc config
 ```
+
+### Lab keys are created locally, never committed
+
+The open5gs MME (external test client) needs a certificate for `mme.epc.lab`. Create it once per machine, before starting
+the `epc` profile:
+
+```bash
+epc/loadtest/open5gs/gen-lab-certs.sh      # writes the git-ignored epc/loadtest/open5gs/config/tls/
+```
+
+Manual `openssl` commands: [`docs/epc/loadtest/open5gs/README.md`](docs/epc/loadtest/open5gs/README.md).

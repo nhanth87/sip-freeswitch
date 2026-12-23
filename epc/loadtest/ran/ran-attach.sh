@@ -7,7 +7,7 @@ set -u
 F=(-f docker-compose.yml -f docker-compose.services.yml -f docker-compose.epc-wire.yml -f docker-compose.epc-ran.yml --profile epc)
 OUT=loadtest/pcaps/ran
 mkdir -p "$OUT"
-BR="br-$(docker network inspect sip-freeswitch_sf-net -f '{{.Id}}' | cut -c1-12)"
+epc/loadtest/open5gs/gen-lab-certs.sh || exit 2
 docker rm -f sip-freeswitch-srsue-1 sip-freeswitch-srsenb-1 ran-cap >/dev/null 2>&1
 docker compose "${F[@]}" up -d --force-recreate postgres-epc epc-hss mme epc-sgwc epc-pgwc epc-pcrf epc-up-linux >/dev/null 2>&1
 for _ in $(seq 1 60); do
@@ -18,6 +18,8 @@ for _ in $(seq 1 40); do
   n=$(docker ps --filter health=healthy --format '{{.Names}}' | grep -cE 'epc-(sgwc-1|pgwc-1|pcrf-1|up-linux-1)')
   [ "$n" -ge 4 ] && break; sleep 3
 done
+# the network exists only after compose up
+BR="br-$(docker network inspect sip-freeswitch_sf-net -f '{{.Id}}' | cut -c1-12)"
 docker run -d --name ran-cap --net host -v "$PWD/$OUT:/cap" nicolaka/netshoot \
   tcpdump -i "$BR" -s 0 -w /cap/ran-attach.pcap "sctp or tcp port 3868 or udp port 2123 or udp port 8805 or udp port 2152" >/dev/null
 sleep 3

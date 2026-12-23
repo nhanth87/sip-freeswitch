@@ -26,6 +26,27 @@ Symlink: `worktrees/sip-freeswitch/main`. Chat worktree: `worktrees/sip-freeswit
 - Never push Digicom-ET/other remotes; no extra mirrors.
 - Public means: no secrets in commits — lab passwords stay in git-ignored files (`deploy/volte/demo-accounts.env`), keys/KEK/DB passwords come from the environment. Scan the diff before every push.
 
+## Tests run on our own core — no substitutes, no silent bugs (NON-NEGOTIABLE, owner 2026-12-18)
+
+**Every test runs on the Elisa MVNO core in this repo.** Never plug someone else's component in to make a test green, report PASS, and keep quiet about the bug.
+
+- **Ours, never substituted:** P/I/S-CSCF, HSS/HLR/AuC, SGW-C, PGW-C, PCRF/PCEF, SGW-U/PGW-U (`epc/`, `elisa/`), plus our FreeSWITCH config and control. No open5gs / free5gc / Kamailio / PyHSS node in these roles, not even "temporarily".
+- **External only as clients of our core (owner confirmed 2026-12-18):** srsUE + srsENB, the open5gs / free5gc MME or AMF, SIPp. They connect into the core; they never replace a core node. Name each one in the report.
+- **No stand-ins inside our code either:** a placeholder container, stub, in-process shortcut, heap store or silent fallback (e.g. Cx down → HSS-lite) on the tested path means **FAIL**, not PASS.
+- **PASS needs a pcap of every hop the claim covers**, from our nodes. Answered signalling does not prove forwarding: "data works" needs GTP-U on S1-U and S5-U plus SGi traffic.
+- **Report every bug you see**, in the same message as the result: failed first attempts, retries, workarounds, skipped or untested hops. Passed on retry = "failed, then passed". Log it in `docs/status/PENDING-ISSUES.md`.
+- If our node cannot do it yet, the result is **FAIL / NOT IMPLEMENTED**. Fix our node; do not swap it.
+
+Why and past cases: [`docs/agents/lessons.md`](docs/agents/lessons.md) § Tests run on our own core.
+
+## Every fix follows the 3GPP spec (owner, 2026-12-18)
+
+- **Strict, nothing invented (owner, 2026-12-18).** Before writing or fixing protocol behaviour, open the clause in the actual document and implement what it says: message, IE presence, flag, cause, timer, order. Not what makes the peer or the test happy, not what you remember.
+- Where the documents are: [`docs/3gpp/README.md`](docs/3gpp/README.md) lists every spec and where its text is on this machine. **No text at hand = not verified:** say so, ask for the document, and do not write the behaviour from memory.
+- A behaviour the spec makes optional or leaves to the operator is a configuration choice; say which option was taken.
+- Cite the clause (TS + §) in the code comment, the test and the report. A test asserts the specified behaviour: messages, IEs, causes, timers, order.
+- If the code must deviate, or the spec text was not available, say so openly in the report and in `docs/status/PENDING-ISSUES.md`. Never present a deviation as conformant.
+
 ## Role — lab IMS Core (not an SBC)
 
 **Elisa is a feature-flagged lab IMS Core** (P/I/S-CSCF + optional HSS-lite) plus **mandatory FreeSWITCH** MRF/AS + ESL control. It is **not** an SBC.
